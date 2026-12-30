@@ -574,6 +574,45 @@ body {
 	flex-shrink: 0;
 }
 
+.vibe-session-row {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+
+.vibe-session-row .vibe-session-item {
+	flex: 1 1 auto;
+	min-width: 0;
+	width: auto;
+}
+
+.vibe-session-delete {
+	flex-shrink: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 22px;
+	height: 22px;
+	padding: 0;
+	border: none;
+	border-radius: 4px;
+	background: transparent;
+	color: var(--vscode-descriptionForeground);
+	font-size: 14px;
+	line-height: 1;
+	cursor: pointer;
+}
+
+.vibe-session-delete:hover:not(:disabled) {
+	background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.16));
+	color: var(--vscode-errorForeground, #f48771);
+}
+
+.vibe-session-delete:disabled {
+	opacity: 0.4;
+	cursor: default;
+}
+
 /* Banners */
 .vibe-banners {
 	display: flex;

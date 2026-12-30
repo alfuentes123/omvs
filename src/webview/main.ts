@@ -63,6 +63,7 @@ let launchOptions: LaunchOption[] = [];
 let supportedHarnesses: SupportedHarnessInfo[] = [
 	{ id: 'vibe', displayName: 'Mistral Vibe', command: 'vibe' },
 	{ id: 'antigravity', displayName: 'Antigravity CLI', command: 'agy' },
+	{ id: 'opencode', displayName: 'OpenCode', command: 'opencode' },
 ];
 let extensionSettings: ExtensionSettingsState = {
 	enableHarnessGui: true,
@@ -72,6 +73,7 @@ let extensionSettings: ExtensionSettingsState = {
 	allHarnesses: [
 		{ id: 'vibe', displayName: 'Mistral Vibe', command: 'vibe' },
 		{ id: 'antigravity', displayName: 'Antigravity CLI', command: 'agy' },
+		{ id: 'opencode', displayName: 'OpenCode', command: 'opencode' },
 	],
 };
 let settingsOpen = false;

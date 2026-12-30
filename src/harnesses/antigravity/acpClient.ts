@@ -104,7 +104,8 @@ function findBinaryOnPath(
 	return undefined;
 }
 
-export function resolveAntigravityExecutablePath(
+export function resolveAcpExecutablePath(
+	defaultCommand: string,
 	configuredPath?: string,
 	env: NodeJS.ProcessEnv = process.env,
 	platform: NodeJS.Platform = process.platform
@@ -115,14 +116,32 @@ export function resolveAntigravityExecutablePath(
 	}
 
 	const names =
-		platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy.bat', 'agy'] : ['agy'];
+		platform === 'win32'
+			? [`${defaultCommand}.exe`, `${defaultCommand}.cmd`, `${defaultCommand}.bat`, defaultCommand]
+			: [defaultCommand];
 
 	const direct = findBinaryOnPath(names, env, platform);
 	if (direct) {
 		return direct;
 	}
 
-	return 'agy';
+	return defaultCommand;
+}
+
+export function resolveAntigravityExecutablePath(
+	configuredPath?: string,
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform
+): string {
+	return resolveAcpExecutablePath('agy', configuredPath, env, platform);
+}
+
+export function resolveOpenCodeExecutablePath(
+	configuredPath?: string,
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform
+): string {
+	return resolveAcpExecutablePath('opencode', configuredPath, env, platform);
 }
 
 function buildCleanBackendEnv(

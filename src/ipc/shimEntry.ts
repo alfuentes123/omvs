@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
 import { isInteractiveAntigravityInvocation } from '../harnesses/antigravity/antigravityArgs';
+import { isInteractiveOpenCodeInvocation } from '../harnesses/opencode/opencodeArgs';
 import { isInteractiveVibeInvocation } from '../harnesses/vibe/vibeArgs';
 
 const INTERCEPT_TIMEOUT_MS = 1500;
@@ -14,6 +15,9 @@ function shouldInterceptCommandArgs(command: string, args: readonly string[]): b
 	}
 	if (normalized === 'agy') {
 		return isInteractiveAntigravityInvocation(args);
+	}
+	if (normalized === 'opencode') {
+		return isInteractiveOpenCodeInvocation(args);
 	}
 	return false;
 }

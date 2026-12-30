@@ -51,6 +51,12 @@
         "icon": "$(sparkle)"
       },
       {
+        "command": "omvs.newOpencode",
+        "title": "New OpenCode",
+        "category": "OMVS",
+        "icon": "$(sparkle)"
+      },
+      {
         "command": "omvs.focus",
         "title": "Focus Terminal",
         "category": "OMVS"
@@ -107,7 +113,7 @@
         "omvs.enableHarnessGui": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically switch OMVS sidebar terminal tabs to a native GUI when running supported AI CLI harnesses (such as Mistral Vibe or Antigravity CLI)."
+          "description": "Automatically switch OMVS sidebar terminal tabs to a native GUI when running supported AI CLI harnesses (such as Mistral Vibe, Antigravity CLI, or OpenCode)."
         },
         "omvs.showEmptyTerminal": {
           "type": "boolean",
@@ -139,6 +145,19 @@
           },
           "default": [],
           "description": "Optional extra flags passed to 'agy acp' (for example, '--sandbox' or '--process-per-session')."
+        },
+        "omvs.opencode.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override path to the opencode executable."
+        },
+        "omvs.opencode.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional extra flags passed to 'opencode acp' (for example, '--print-logs')."
         },
         "omvs.launchOptions": {
           "type": "array",
