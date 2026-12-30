@@ -51,6 +51,12 @@
         "icon": "$(sparkle)"
       },
       {
+        "command": "omvs.newOmp",
+        "title": "New OMP",
+        "category": "OMVS",
+        "icon": "$(sparkle)"
+      },
+      {
         "command": "omvs.newOpencode",
         "title": "New OpenCode",
         "category": "OMVS",
@@ -113,7 +119,7 @@
         "omvs.enableHarnessGui": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically switch OMVS sidebar terminal tabs to a native GUI when running supported AI CLI harnesses (such as Mistral Vibe, Antigravity CLI, or OpenCode)."
+          "description": "Automatically switch OMVS sidebar terminal tabs to a native GUI when running supported AI CLI harnesses (such as Mistral Vibe, Antigravity CLI, OpenCode, or OMP)."
         },
         "omvs.showEmptyTerminal": {
           "type": "boolean",
@@ -158,6 +164,19 @@
           },
           "default": [],
           "description": "Optional extra flags passed to 'opencode acp' (for example, '--print-logs')."
+        },
+        "omvs.omp.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override path to the omp executable."
+        },
+        "omvs.omp.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional extra flags passed to 'omp --mode rpc-ui' (for example, '--profile', 'work' or '--advisor')."
         },
         "omvs.launchOptions": {
           "type": "array",

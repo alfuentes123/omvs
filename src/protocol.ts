@@ -16,7 +16,7 @@ import type {
 	WorkspaceTrustDetails,
 } from './harnesses/vibe/wireTypes';
 
-export type HarnessId = 'vibe' | 'antigravity' | 'opencode';
+export type HarnessId = 'vibe' | 'antigravity' | 'opencode' | 'omp';
 
 export interface LaunchOption {
 	name: string;
@@ -125,6 +125,13 @@ export interface HarnessUsageCost {
 	currency: string;
 }
 
+export interface HarnessStatusBadge {
+	id: string;
+	label: string;
+	tone?: 'neutral' | 'accent' | 'warning';
+	title?: string;
+}
+
 export interface HarnessUiCapabilities {
 	canForkSession?: boolean;
 	canRenameSession?: boolean;
@@ -163,6 +170,7 @@ export interface HarnessUiState {
 	stats?: AgentStatsSnapshot;
 	contextWindow: number;
 	usageCost?: HarnessUsageCost;
+	statusBadges?: HarnessStatusBadge[];
 	plans?: HarnessPlan[];
 	configOptions?: HarnessConfigOption[];
 	capabilities?: HarnessUiCapabilities;

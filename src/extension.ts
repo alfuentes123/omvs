@@ -24,6 +24,9 @@ export function activate(context: vscode.ExtensionContext): void {
 		vscode.commands.registerCommand('omvs.newOpencode', () => {
 			void provider.newOpencode();
 		}),
+		vscode.commands.registerCommand('omvs.newOmp', () => {
+			void provider.newOmp();
+		}),
 		vscode.commands.registerCommand('omvs.focus', () => {
 			void provider.focus();
 		}),
