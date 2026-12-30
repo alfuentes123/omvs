@@ -1,11 +1,17 @@
 import type { HarnessId } from '../protocol';
+import { antigravityHarnessDefinition } from './antigravity/antigravitySession';
 import type { HarnessDefinition } from './types';
 import { vibeHarnessDefinition } from './vibe/vibeSession';
 
 export class HarnessRegistry {
 	private readonly definitions: readonly HarnessDefinition[];
 
-	constructor(definitions: readonly HarnessDefinition[] = [vibeHarnessDefinition]) {
+	constructor(
+		definitions: readonly HarnessDefinition[] = [
+			vibeHarnessDefinition,
+			antigravityHarnessDefinition,
+		]
+	) {
 		this.definitions = [...definitions];
 	}
 

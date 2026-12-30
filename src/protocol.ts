@@ -16,7 +16,7 @@ import type {
 	WorkspaceTrustDetails,
 } from './harnesses/vibe/wireTypes';
 
-export type HarnessId = 'vibe';
+export type HarnessId = 'vibe' | 'antigravity';
 
 export interface LaunchOption {
 	name: string;
@@ -57,12 +57,86 @@ export interface HarnessNotice {
 export type HarnessUiStatus =
 	| 'connecting'
 	| 'needs_trust'
+	| 'needs_auth'
 	| 'picking_session'
 	| 'ready'
 	| 'error';
 
+export interface HarnessAuthMethod {
+	id: string;
+	name: string;
+	description?: string;
+	type?: string;
+}
+
+export interface HarnessAuthDetails {
+	methods: HarnessAuthMethod[];
+	message?: string;
+	isAuthenticating?: boolean;
+}
+
+export interface HarnessPlanEntry {
+	content: string;
+	priority?: 'high' | 'medium' | 'low';
+	status: 'pending' | 'in_progress' | 'completed';
+}
+
+export type HarnessPlan =
+	| {
+			id: string;
+			type: 'items';
+			entries: HarnessPlanEntry[];
+	  }
+	| {
+			id: string;
+			type: 'markdown';
+			content: string;
+			path?: string | null;
+	  };
+
+export interface HarnessConfigSelectChoice {
+	value: string;
+	name: string;
+	description?: string;
+	group?: string;
+}
+
+export type HarnessConfigOption =
+	| {
+			id: string;
+			name: string;
+			description?: string;
+			category?: string;
+			type: 'select';
+			currentValue: string;
+			options: HarnessConfigSelectChoice[];
+	  }
+	| {
+			id: string;
+			name: string;
+			description?: string;
+			category?: string;
+			type: 'boolean';
+			currentValue: boolean;
+	  };
+
+export interface HarnessUsageCost {
+	amount: number;
+	currency: string;
+}
+
+export interface HarnessUiCapabilities {
+	canForkSession?: boolean;
+	canRenameSession?: boolean;
+	canCycleMode?: boolean;
+	supportsSteer?: boolean;
+}
+
 export interface HarnessUiState {
 	harnessId: HarnessId;
+	displayName?: string;
+	settingsQuery?: string;
+	composerPlaceholder?: string;
 	status: HarnessUiStatus;
 	cwd: string;
 	sessionId?: string;
@@ -81,12 +155,18 @@ export interface HarnessUiState {
 	agents: AgentSummary[];
 	activeAgent?: AgentSummary;
 	commands: CommandSummary[];
+	builtinCommands?: CommandSummary[];
 	skills: SkillSummary[];
 	stats?: AgentStatsSnapshot;
 	contextWindow: number;
+	usageCost?: HarnessUsageCost;
+	plans?: HarnessPlan[];
+	configOptions?: HarnessConfigOption[];
+	capabilities?: HarnessUiCapabilities;
 	validationWarnings: string[];
 	notices: HarnessNotice[];
 	trustDetails?: WorkspaceTrustDetails;
+	authDetails?: HarnessAuthDetails;
 	sessionList?: PublicSession[];
 	errorMessage?: string;
 	hasUnderlyingTerminal: boolean;
@@ -99,10 +179,13 @@ export type HarnessAction =
 	| { type: 'setModel'; modelAlias: string; reasoningEffort?: string; sessionOnly?: boolean }
 	| { type: 'setApprovalPolicy'; policyName: string }
 	| { type: 'setAgent'; agentName: string }
+	| { type: 'setConfigOption'; configId: string; value: string | boolean }
+	| { type: 'cycleMode' }
 	| {
 			type: 'answerApproval';
 			callbackId: string;
 			decisionType: ApprovalDecisionType;
+			optionId?: string;
 			pathScope?: PathGrantScope | null;
 			allowOutsideDefaultScope?: boolean;
 			feedback?: string | null;
@@ -113,13 +196,22 @@ export type HarnessAction =
 			answers: UserAnswer[];
 			cancelled: boolean;
 	  }
+	| {
+			type: 'answerElicitation';
+			callbackId: string;
+			action: 'accept' | 'decline' | 'cancel';
+			content?: Record<string, unknown>;
+	  }
 	| { type: 'listSessions' }
 	| { type: 'resumeSession'; sessionId: string }
 	| { type: 'newSession' }
+	| { type: 'forkSession'; sessionId?: string }
+	| { type: 'renameSession'; sessionId?: string; title: string }
 	| { type: 'compactSession'; extraInstructions?: string }
 	| { type: 'clearHistory' }
 	| { type: 'reloadConfig' }
 	| { type: 'resolveTrust'; decision: WorkspaceTrustDecision }
+	| { type: 'authenticate'; methodId: string; apiKey?: string }
 	| { type: 'dismissNotice'; id: string }
 	| { type: 'retryConnect' };
 

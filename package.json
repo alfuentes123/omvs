@@ -45,6 +45,12 @@
         "icon": "$(sparkle)"
       },
       {
+        "command": "omvs.newAntigravity",
+        "title": "New Antigravity CLI",
+        "category": "OMVS",
+        "icon": "$(sparkle)"
+      },
+      {
         "command": "omvs.focus",
         "title": "Focus Terminal",
         "category": "OMVS"
@@ -101,7 +107,7 @@
         "omvs.enableHarnessGui": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically switch OMVS sidebar terminal tabs to a native GUI when running supported AI CLI harnesses (such as Mistral Vibe)."
+          "description": "Automatically switch OMVS sidebar terminal tabs to a native GUI when running supported AI CLI harnesses (such as Mistral Vibe or Antigravity CLI)."
         },
         "omvs.showEmptyTerminal": {
           "type": "boolean",
@@ -120,6 +126,19 @@
           "type": "string",
           "default": "",
           "description": "Optional override path to the vibe-app-server executable."
+        },
+        "omvs.antigravity.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override path to the agy (Antigravity CLI) executable."
+        },
+        "omvs.antigravity.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional extra flags passed to 'agy acp' (for example, '--sandbox' or '--process-per-session')."
         },
         "omvs.launchOptions": {
           "type": "array",

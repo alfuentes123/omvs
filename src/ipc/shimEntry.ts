@@ -2,13 +2,18 @@ import * as childProcess from 'node:child_process';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
+import { isInteractiveAntigravityInvocation } from '../harnesses/antigravity/antigravityArgs';
 import { isInteractiveVibeInvocation } from '../harnesses/vibe/vibeArgs';
 
 const INTERCEPT_TIMEOUT_MS = 1500;
 
 function shouldInterceptCommandArgs(command: string, args: readonly string[]): boolean {
-	if (command.toLowerCase() === 'vibe') {
+	const normalized = command.toLowerCase();
+	if (normalized === 'vibe') {
 		return isInteractiveVibeInvocation(args);
+	}
+	if (normalized === 'agy') {
+		return isInteractiveAntigravityInvocation(args);
 	}
 	return false;
 }
