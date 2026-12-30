@@ -234,6 +234,7 @@ export class VibePanel {
 	private readonly contextTextEl: HTMLSpanElement;
 	private readonly contextFillEl: HTMLDivElement;
 	private readonly costBadgeEl: HTMLSpanElement;
+	private readonly statusBadgesEl: HTMLDivElement;
 	private readonly sessionsBtn: HTMLButtonElement;
 	private readonly forkBtn: HTMLButtonElement;
 	private readonly rawTuiBtn: HTMLButtonElement;
@@ -270,6 +271,7 @@ export class VibePanel {
 	private lastCallbackSignature = '';
 	private lastPlanSignature = '';
 	private lastExtraControlsSignature = '';
+	private lastStatusBadgesSignature = '';
 	private slashSuggestions: SlashSuggestion[] = [];
 	private slashActiveIndex = 0;
 
@@ -303,6 +305,10 @@ export class VibePanel {
 		this.costBadgeEl.className = 'vibe-cost-badge';
 		this.costBadgeEl.hidden = true;
 
+		this.statusBadgesEl = document.createElement('div');
+		this.statusBadgesEl.className = 'vibe-status-badges';
+		this.statusBadgesEl.hidden = true;
+
 		this.sessionsBtn = this.makeHeaderBtn('Sessions', 'Browse & switch sessions', () => {
 			this.sessionsOpen = !this.sessionsOpen;
 			if (this.sessionsOpen) {
@@ -322,7 +328,13 @@ export class VibePanel {
 
 		const headerLeft = document.createElement('div');
 		headerLeft.className = 'vibe-header-left';
-		headerLeft.append(this.contextBadgeEl, this.costBadgeEl, this.sessionsBtn, this.forkBtn);
+		headerLeft.append(
+			this.contextBadgeEl,
+			this.costBadgeEl,
+			this.statusBadgesEl,
+			this.sessionsBtn,
+			this.forkBtn
+		);
 
 		headerActions.append(headerLeft, this.rawTuiBtn);
 		header.append(headerActions);
@@ -577,6 +589,28 @@ export class VibePanel {
 			this.costBadgeEl.title = `Cumulative session usage: ${formatUsageCost(state.usageCost)}`;
 		} else {
 			this.costBadgeEl.hidden = true;
+		}
+
+		const badges = state.statusBadges ?? [];
+		const badgeSig = JSON.stringify(badges);
+		if (badgeSig !== this.lastStatusBadgesSignature) {
+			this.lastStatusBadgesSignature = badgeSig;
+			if (badges.length === 0) {
+				this.statusBadgesEl.hidden = true;
+				this.statusBadgesEl.replaceChildren();
+			} else {
+				this.statusBadgesEl.hidden = false;
+				this.statusBadgesEl.replaceChildren();
+				for (const badge of badges) {
+					const pill = document.createElement('span');
+					pill.className = `vibe-status-badge ${badge.tone ?? 'neutral'}`;
+					pill.textContent = badge.label;
+					if (badge.title) {
+						pill.title = badge.title;
+					}
+					this.statusBadgesEl.append(pill);
+				}
+			}
 		}
 
 		this.sessionsBtn.disabled =
@@ -2261,7 +2295,9 @@ export class VibePanel {
 		this.effortSelect.disabled = !ready || thinkingLevels.length === 0;
 
 		// Mode / approval policy dropdown
-		const modeLabel = state.harnessId === 'antigravity' ? 'Execution mode (Shift+Tab to cycle)' : 'Approval policy';
+		const modeLabel =
+			state.modeControlLabel ||
+			(state.harnessId === 'antigravity' ? 'Execution mode (Shift+Tab to cycle)' : 'Approval policy');
 		this.policySelect.setAttribute('aria-label', modeLabel);
 		this.policySelect.title = modeLabel;
 		this.syncSelectOptions(

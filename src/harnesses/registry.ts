@@ -1,5 +1,6 @@
 import type { HarnessId } from '../protocol';
 import { antigravityHarnessDefinition } from './antigravity/antigravitySession';
+import { ompHarnessDefinition } from './omp/ompSession';
 import type { HarnessDefinition } from './types';
 import { vibeHarnessDefinition } from './vibe/vibeSession';
 
@@ -10,6 +11,7 @@ export class HarnessRegistry {
 		definitions: readonly HarnessDefinition[] = [
 			vibeHarnessDefinition,
 			antigravityHarnessDefinition,
+			ompHarnessDefinition,
 		]
 	) {
 		this.definitions = [...definitions];
