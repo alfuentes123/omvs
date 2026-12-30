@@ -314,6 +314,40 @@ rl.on('line', (line) => {
 
 	if (msg.method === 'session/load') {
 		const sid = msg.params.sessionId;
+		if (sid === 'ses_stale_deleted') {
+			send({
+				jsonrpc: '2.0',
+				id: msg.id,
+				error: {
+					code: -32002,
+					message: 'Session not found',
+				},
+			});
+			return;
+		}
+		if (sid === 'ses_worktree_broken') {
+			if (msg.params.cwd !== '/worktree/missing') {
+				send({
+					jsonrpc: '2.0',
+					id: msg.id,
+					error: {
+						code: -32602,
+						message: 'Session belongs to another directory',
+						data: { directory: '/worktree/missing' },
+					},
+				});
+			} else {
+				send({
+					jsonrpc: '2.0',
+					id: msg.id,
+					error: {
+						code: -32602,
+						message: 'Directory is outside project',
+					},
+				});
+			}
+			return;
+		}
 		if (sid === 'ses_worktree' && msg.params.cwd !== '/worktree/alt') {
 			send({
 				jsonrpc: '2.0',
@@ -1115,6 +1149,57 @@ suite('OpenCodeSession', () => {
 						e.content[0].text === 'Replayed assistant answer'
 				)
 			);
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	test('keeps failed session loads out of ready state, clears sessionId, and restores cwd', async () => {
+		const session = createSession();
+		try {
+			await session.start();
+			const ready = await waitForState(session, (s) => s.status === 'ready');
+			const originalCwd = ready.cwd;
+
+			// Stale/deleted session fails session/load -> picking_session, no sessionId, error notice
+			await session.handleAction({ type: 'resumeSession', sessionId: 'ses_stale_deleted' });
+			const afterStale = await waitForState(
+				session,
+				(s) =>
+					s.status === 'picking_session' &&
+					Array.isArray(s.sessionList) &&
+					s.sessionList.length === 2
+			);
+			assert.strictEqual(afterStale.sessionId, undefined);
+			assert.strictEqual(afterStale.cwd, originalCwd);
+			assert.ok(
+				afterStale.notices.some(
+					(n) => n.level === 'error' && n.message.includes('Session not found')
+				)
+			);
+
+			// Failed worktree retry must also stay non-ready and restore original cwd
+			await session.handleAction({ type: 'resumeSession', sessionId: 'ses_worktree_broken' });
+			const afterBrokenWorktree = await waitForState(
+				session,
+				(s) =>
+					s.status === 'picking_session' &&
+					s.notices.some(
+						(n) =>
+							n.level === 'error' &&
+							n.message.includes('Directory is outside project')
+					)
+			);
+			assert.strictEqual(afterBrokenWorktree.sessionId, undefined);
+			assert.strictEqual(afterBrokenWorktree.cwd, originalCwd);
+
+			// User can still recover cleanly by starting a fresh session
+			await session.handleAction({ type: 'newSession' });
+			const recovered = await waitForState(
+				session,
+				(s) => s.status === 'ready' && Boolean(s.sessionId)
+			);
+			assert.strictEqual(recovered.cwd, originalCwd);
 		} finally {
 			await session.dispose();
 		}

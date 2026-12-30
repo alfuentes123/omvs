@@ -965,15 +965,25 @@ export class OpenCodeSession implements HarnessSession {
 			}
 		};
 
+		const previousCwd = this.activeCwd;
 		try {
-			return await attemptOpen(this.activeCwd);
+			return await attemptOpen(previousCwd);
 		} catch (err) {
 			// OpenCode rejects mismatched worktree/project cwd with data.directory.
 			const suggestedDir = extractErrorDirectory(err);
-			if (suggestedDir && path.resolve(suggestedDir) !== path.resolve(this.activeCwd)) {
+			if (suggestedDir && path.resolve(suggestedDir) !== path.resolve(previousCwd)) {
+				this.resetSessionState();
 				this.activeCwd = suggestedDir;
-				return await attemptOpen(suggestedDir);
+				try {
+					return await attemptOpen(suggestedDir);
+				} catch (retryErr) {
+					this.resetSessionState();
+					this.activeCwd = previousCwd;
+					throw retryErr;
+				}
 			}
+			this.resetSessionState();
+			this.activeCwd = previousCwd;
 			throw err;
 		}
 	}
@@ -1087,15 +1097,37 @@ export class OpenCodeSession implements HarnessSession {
 			if (this.disposed || this.client !== client) {
 				return;
 			}
-			if (this.isAuthRequiredError(err)) {
-				this.enterNeedsAuth(
-					'OpenCode requires provider authentication. Run `opencode auth login` in a terminal, then click Retry.'
-				);
-				return;
-			}
-			this.status = 'ready';
-			this.pushNotice('error', `Failed to open session: ${formatOpenCodeRpcError(err)}`);
+			this.enterFailedSessionOpen(client, request, err);
 		}
+	}
+
+	private enterFailedSessionOpen(
+		client: AcpClient,
+		request: SessionOpenRequest,
+		err: unknown
+	): void {
+		this.resetSessionState();
+		if (this.isAuthRequiredError(err)) {
+			this.enterNeedsAuth(
+				'OpenCode requires provider authentication. Run `opencode auth login` in a terminal, then click Retry.'
+			);
+			return;
+		}
+		const message = `Failed to open session: ${formatOpenCodeRpcError(err)}`;
+		if (
+			request.mode !== 'new' &&
+			client.isAlive &&
+			this.agentCapabilities?.sessionCapabilities?.list
+		) {
+			this.status = 'picking_session';
+			this.errorMessage = undefined;
+			this.pushNotice('error', message);
+			void this.handleListSessions();
+			return;
+		}
+		this.status = 'error';
+		this.errorMessage = message;
+		this.flushEmit();
 	}
 
 	private async handleForkSession(explicitSessionId?: string): Promise<void> {
@@ -1164,12 +1196,22 @@ export class OpenCodeSession implements HarnessSession {
 			}
 
 			if (this.sessionId === targetSessionId) {
-				this.sessionId = undefined;
-				await this.openSessionOnClient(client, {
+				const replacementRequest: SessionOpenRequest = {
 					mode: 'new',
 					includeInitialPrompt: false,
-				});
-				this.pushNotice('info', 'Deleted session and started a fresh session.');
+				};
+				this.sessionId = undefined;
+				this.status = 'connecting';
+				this.flushEmit();
+				try {
+					await this.openSessionOnClient(client, replacementRequest);
+					this.pushNotice('info', 'Deleted session and started a fresh session.');
+				} catch (openErr) {
+					if (this.disposed || this.client !== client) {
+						return;
+					}
+					this.enterFailedSessionOpen(client, replacementRequest, openErr);
+				}
 			} else {
 				this.flushEmit();
 			}
