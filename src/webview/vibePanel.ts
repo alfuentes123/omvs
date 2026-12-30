@@ -633,6 +633,21 @@ export class VibePanel {
 			actions.append(forkBtn);
 		}
 
+		if (state.capabilities?.canCompactSession && state.sessionId && !forceShow) {
+			const compactBtn = document.createElement('button');
+			compactBtn.type = 'button';
+			compactBtn.className = 'vibe-btn secondary small';
+			compactBtn.textContent = 'Compact';
+			compactBtn.title = 'Compact session context';
+			compactBtn.disabled = state.isRunning;
+			compactBtn.addEventListener('click', () => {
+				this.sessionsOpen = false;
+				this.renderSessionDrawer();
+				this.host.sendAction({ type: 'compactSession' });
+			});
+			actions.append(compactBtn);
+		}
+
 		if (!forceShow) {
 			const closeBtn = document.createElement('button');
 			closeBtn.type = 'button';
@@ -702,6 +717,7 @@ export class VibePanel {
 			empty.textContent = 'No saved sessions for this folder.';
 			listEl.append(empty);
 		} else {
+			const canDelete = Boolean(state.capabilities?.canDeleteSession);
 			for (const item of sessions) {
 				const row = document.createElement('button');
 				row.type = 'button';
@@ -727,7 +743,30 @@ export class VibePanel {
 						this.renderSessionDrawer();
 					}
 				});
-				listEl.append(row);
+
+				if (canDelete) {
+					const rowWrap = document.createElement('div');
+					rowWrap.className = 'vibe-session-row';
+
+					const deleteBtn = document.createElement('button');
+					deleteBtn.type = 'button';
+					deleteBtn.className = 'vibe-session-delete';
+					deleteBtn.textContent = '×';
+					deleteBtn.title = 'Delete session';
+					deleteBtn.setAttribute(
+						'aria-label',
+						`Delete session ${item.title?.trim() || item.id.slice(0, 8)}`
+					);
+					deleteBtn.disabled = state.isRunning && item.id === state.sessionId;
+					deleteBtn.addEventListener('click', () => {
+						this.host.sendAction({ type: 'deleteSession', sessionId: item.id });
+					});
+
+					rowWrap.append(row, deleteBtn);
+					listEl.append(rowWrap);
+				} else {
+					listEl.append(row);
+				}
 			}
 		}
 
@@ -810,7 +849,17 @@ export class VibePanel {
 			const nonApiMethods = state.authDetails.methods.filter(
 				(m) => m.id !== 'gemini-api-key' && m.type !== 'terminal'
 			);
+			const terminalMethods = state.authDetails.methods.filter((m) => m.type === 'terminal');
 			const apiKeyMethod = state.authDetails.methods.find((m) => m.id === 'gemini-api-key');
+
+			for (const terminalMethod of terminalMethods) {
+				if (terminalMethod.description) {
+					const hint = document.createElement('div');
+					hint.className = 'vibe-banner-meta';
+					hint.textContent = `${terminalMethod.name}: ${terminalMethod.description}`;
+					card.append(hint);
+				}
+			}
 
 			if (nonApiMethods.length > 0) {
 				const btnRow = document.createElement('div');
@@ -2225,13 +2274,17 @@ export class VibePanel {
 	private renderFooter(state: HarnessUiState): void {
 		const displayName = this.getDisplayName(state);
 		const ready = state.status === 'ready';
-		this.composerInput.disabled = !ready;
+		const canSteer = state.capabilities?.supportsSteer !== false;
+		const canSend = ready && (!state.isRunning || canSteer);
+		this.composerInput.disabled = !canSend;
 		this.composerInput.placeholder = state.isRunning
-			? 'Steer running turn…'
+			? canSteer
+				? 'Steer running turn…'
+				: 'Wait for current turn to finish (or click Stop)…'
 			: state.composerPlaceholder || `Ask ${displayName}… (type / for commands)`;
 
-		this.primaryActionBtn.disabled = !ready;
-		this.primaryActionBtn.textContent = state.isRunning ? 'Steer' : 'Send';
+		this.primaryActionBtn.disabled = !canSend;
+		this.primaryActionBtn.textContent = state.isRunning && canSteer ? 'Steer' : 'Send';
 		this.stopBtn.hidden = !state.isRunning;
 		this.retryBtn.hidden = !ready || state.isRunning || !state.canRetry;
 
@@ -2261,7 +2314,11 @@ export class VibePanel {
 		this.effortSelect.disabled = !ready || thinkingLevels.length === 0;
 
 		// Mode / approval policy dropdown
-		const modeLabel = state.harnessId === 'antigravity' ? 'Execution mode (Shift+Tab to cycle)' : 'Approval policy';
+		const modeLabel =
+			state.modeLabel ||
+			(state.harnessId === 'antigravity'
+				? 'Execution mode (Shift+Tab to cycle)'
+				: 'Approval policy');
 		this.policySelect.setAttribute('aria-label', modeLabel);
 		this.policySelect.title = modeLabel;
 		this.syncSelectOptions(
@@ -2560,7 +2617,11 @@ export class VibePanel {
 
 	private submitComposer(): void {
 		const text = this.composerInput.value.trim();
-		if (!text || this.state?.status !== 'ready') {
+		if (
+			!text ||
+			this.state?.status !== 'ready' ||
+			(this.state.isRunning && this.state.capabilities?.supportsSteer === false)
+		) {
 			return;
 		}
 		this.composerInput.value = '';

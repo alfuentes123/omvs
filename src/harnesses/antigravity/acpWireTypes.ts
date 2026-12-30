@@ -25,6 +25,7 @@ export interface AcpClientCapabilities {
 			boolean?: Record<string, unknown> | null;
 		};
 	};
+	_meta?: Record<string, unknown>;
 }
 
 export interface AcpSessionCapabilities {
@@ -55,6 +56,7 @@ export interface AcpAgentCapabilities {
 		logout?: Record<string, unknown> | null;
 		status?: Record<string, unknown> | null;
 	};
+	_meta?: Record<string, unknown>;
 }
 
 export interface AcpAuthMethod {
@@ -78,6 +80,7 @@ export interface AcpInitializeResponse {
 	agentCapabilities?: AcpAgentCapabilities;
 	agentInfo?: AcpImplementationInfo;
 	authMethods?: AcpAuthMethod[];
+	_meta?: Record<string, unknown>;
 }
 
 export interface AcpAuthAccount {
@@ -197,8 +200,22 @@ export interface AcpSetTitleResponse {
 	title: string;
 }
 
+export interface AcpPromptUsage {
+	inputTokens?: number;
+	outputTokens?: number;
+	totalTokens?: number;
+	cachedReadTokens?: number;
+	cachedWriteTokens?: number;
+}
+
 export interface AcpPromptResponse {
 	stopReason: 'end_turn' | 'max_tokens' | 'max_turn_requests' | 'refusal' | 'cancelled' | string;
+	usage?: AcpPromptUsage | null;
+	_meta?: Record<string, unknown>;
+}
+
+export interface AcpSteeringResponse {
+	outcome: 'injected' | 'promptRequired' | 'startedNewTurn' | string;
 }
 
 export type AcpContentBlock =
@@ -231,6 +248,7 @@ export interface AcpToolCallUpdatePayload {
 	locations?: AcpToolCallLocation[] | null;
 	rawInput?: unknown;
 	rawOutput?: unknown;
+	_meta?: Record<string, unknown>;
 }
 
 export interface AcpPlanEntry {
@@ -257,16 +275,19 @@ export type AcpSessionUpdate =
 			sessionUpdate: 'user_message_chunk';
 			messageId?: string | null;
 			content: AcpContentBlock;
+			_meta?: Record<string, unknown>;
 	  }
 	| {
 			sessionUpdate: 'agent_message_chunk';
 			messageId?: string | null;
 			content: AcpContentBlock;
+			_meta?: Record<string, unknown>;
 	  }
 	| {
 			sessionUpdate: 'agent_thought_chunk';
 			messageId?: string | null;
 			content: AcpContentBlock;
+			_meta?: Record<string, unknown>;
 	  }
 	| ({
 			sessionUpdate: 'tool_call';
