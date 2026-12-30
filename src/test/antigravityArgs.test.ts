@@ -17,9 +17,15 @@ suite('antigravityArgs', () => {
 		assert.strictEqual(isInteractiveAntigravityInvocation(['--output-format=stream-json']), false);
 		assert.strictEqual(isInteractiveAntigravityInvocation(['--input-format', 'stream-json']), false);
 		assert.strictEqual(isInteractiveAntigravityInvocation(['--json-schema', '{}']), false);
+		assert.strictEqual(isInteractiveAntigravityInvocation(['--settings', '{"agentMode":"plan"}']), false);
+		assert.strictEqual(isInteractiveAntigravityInvocation(['--settings=./override.json']), false);
+		assert.strictEqual(isInteractiveAntigravityInvocation(['--project', 'proj-1']), false);
+		assert.strictEqual(isInteractiveAntigravityInvocation(['--project=proj-1']), false);
+		assert.strictEqual(isInteractiveAntigravityInvocation(['--new-project']), false);
 		assert.strictEqual(isInteractiveAntigravityInvocation(['--hub']), false);
 		assert.strictEqual(isInteractiveAntigravityInvocation(['--remote-agent']), false);
 		assert.strictEqual(isInteractiveAntigravityInvocation(['--server']), false);
+		assert.strictEqual(isInteractiveAntigravityInvocation(['--no-server']), false);
 		assert.strictEqual(isInteractiveAntigravityInvocation(['--login']), false);
 		assert.strictEqual(isInteractiveAntigravityInvocation(['-h']), false);
 		assert.strictEqual(isInteractiveAntigravityInvocation(['--help']), false);
@@ -38,9 +44,11 @@ suite('antigravityArgs', () => {
 			'login',
 			'logout',
 			'mcp',
+			'mic-serve',
 			'models',
 			'plugin',
 			'plugins',
+			'remote-control',
 			'server',
 			'update',
 			'usage',
@@ -65,6 +73,7 @@ suite('antigravityArgs', () => {
 		assert.strictEqual(isInteractiveAntigravityInvocation(['--conversation', 'sess-123']), true);
 		assert.strictEqual(isInteractiveAntigravityInvocation(['-i', 'explain this repo']), true);
 		assert.strictEqual(isInteractiveAntigravityInvocation(['--sandbox']), true);
+		assert.strictEqual(isInteractiveAntigravityInvocation(['--ide-mcp-port', '9001']), true);
 		assert.strictEqual(isInteractiveAntigravityInvocation(['fix the failing tests']), true);
 	});
 
@@ -87,6 +96,7 @@ suite('antigravityArgs', () => {
 				'/tmp/agy.log',
 				'--disable-telemetry',
 				'--process-per-session',
+				'--ide-mcp-port=9001',
 				'refactor auth',
 			],
 			cwd
@@ -107,6 +117,7 @@ suite('antigravityArgs', () => {
 		assert.strictEqual(parsed.logFile, '/tmp/agy.log');
 		assert.strictEqual(parsed.disableTelemetry, true);
 		assert.strictEqual(parsed.processPerSession, true);
+		assert.strictEqual(parsed.ideMcpPort, '9001');
 		assert.strictEqual(parsed.initialPrompt, 'refactor auth');
 	});
 
@@ -124,7 +135,7 @@ suite('antigravityArgs', () => {
 	test('buildAcpSpawnArgs constructs agy acp invocation with parsed flags and extraArgs', () => {
 		const cwd = path.resolve('repo');
 		const parsed = parseAntigravityArgs(
-			['--add-dir', '../lib', '--agent', 'coder', '--sandbox'],
+			['--add-dir', '../lib', '--agent', 'coder', '--sandbox', '--ide-mcp-port', '9001'],
 			cwd
 		);
 		const spawnArgs = buildAcpSpawnArgs(parsed, ['acp', '--process-per-session', '  ']);
@@ -135,6 +146,8 @@ suite('antigravityArgs', () => {
 			'--agent',
 			'coder',
 			'--sandbox',
+			'--ide-mcp-port',
+			'9001',
 			'--process-per-session',
 		]);
 	});

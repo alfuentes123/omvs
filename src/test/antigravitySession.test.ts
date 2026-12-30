@@ -236,20 +236,51 @@ rl.on('line', (line) => {
 			break;
 		}
 		case 'session/list': {
-			send({
-				jsonrpc: '2.0',
-				id: msg.id,
-				result: {
-					sessions: [
-						{
-							sessionId: 'agy-prev-1',
-							cwd: msg.params.cwd || '/repo',
-							title: 'Previous Refactor',
-							updatedAt: '2026-12-29T12:00:00Z',
-						},
-					],
-				},
-			});
+			if (!msg.params.cursor) {
+				send({
+					jsonrpc: '2.0',
+					id: msg.id,
+					result: {
+						sessions: [
+							{
+								sessionId: 'agy-prev-1',
+								cwd: msg.params.cwd || '/repo',
+								title: 'Previous Refactor',
+								updatedAt: '2026-12-29T12:00:00Z',
+							},
+						],
+						nextCursor: 'page-2',
+					},
+				});
+			} else if (msg.params.cursor === 'page-2') {
+				send({
+					jsonrpc: '2.0',
+					id: msg.id,
+					result: {
+						sessions: [
+							{
+								sessionId: 'agy-prev-1',
+								cwd: msg.params.cwd || '/repo',
+								title: 'Previous Refactor',
+								updatedAt: '2026-12-29T12:00:00Z',
+							},
+							{
+								sessionId: 'agy-prev-2',
+								cwd: msg.params.cwd || '/repo',
+								title: 'Older Bugfix',
+								updatedAt: '2026-12-28T10:00:00Z',
+							},
+						],
+						nextCursor: null,
+					},
+				});
+			} else {
+				send({
+					jsonrpc: '2.0',
+					id: msg.id,
+					result: { sessions: [] },
+				});
+			}
 			break;
 		}
 		case 'session/load': {
@@ -589,10 +620,12 @@ suite('AntigravitySession & AcpClient', () => {
 			await session.handleAction({ type: 'renameSession', title: 'Production Deploy Fork' });
 			assert.strictEqual(latestState.title, 'Production Deploy Fork');
 
-			// List & load session with history replay
+			// List (paginated via nextCursor) & load session with history replay
 			await session.handleAction({ type: 'listSessions' });
-			assert.strictEqual(latestState.sessionList?.length, 1);
-			assert.strictEqual(latestState.sessionList?.[0].id, 'agy-prev-1');
+			assert.deepStrictEqual(
+				latestState.sessionList?.map((s) => s.id),
+				['agy-prev-1', 'agy-prev-2']
+			);
 
 			await session.handleAction({ type: 'resumeSession', sessionId: 'agy-prev-1' });
 			const loaded = await waitForState(

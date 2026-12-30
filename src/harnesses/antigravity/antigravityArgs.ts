@@ -16,6 +16,7 @@ export interface ParsedAntigravityArgs {
 	readonly logFile?: string;
 	readonly disableTelemetry: boolean;
 	readonly processPerSession: boolean;
+	readonly ideMcpPort?: string;
 	readonly initialPrompt?: string;
 }
 
@@ -28,10 +29,14 @@ const NON_INTERACTIVE_FLAGS = new Set([
 	'--json-schema',
 	'--print-timeout',
 	'--disable-slash-commands',
+	'--settings',
+	'--project',
+	'--new-project',
 	'--hub',
 	'--hub-port',
 	'--remote-control',
 	'--server',
+	'--no-server',
 	'--remote-agent',
 	'--login',
 	'-h',
@@ -47,6 +52,8 @@ const NON_INTERACTIVE_PREFIXES = [
 	'--input-format=',
 	'--json-schema=',
 	'--print-timeout=',
+	'--settings=',
+	'--project=',
 	'--hub-port=',
 ];
 
@@ -62,9 +69,11 @@ const NON_INTERACTIVE_SUBCOMMANDS = new Set([
 	'login',
 	'logout',
 	'mcp',
+	'mic-serve',
 	'models',
 	'plugin',
 	'plugins',
+	'remote-control',
 	'server',
 	'update',
 	'usage',
@@ -80,8 +89,6 @@ const VALUE_TAKING_OPTIONS = new Set([
 	'--conversation',
 	'-i',
 	'--prompt-interactive',
-	'--settings',
-	'--project',
 	'--log-file',
 	'--ide-mcp-port',
 ]);
@@ -166,6 +173,7 @@ export function parseAntigravityArgs(
 	let logFile: string | undefined;
 	let disableTelemetry = false;
 	let processPerSession = false;
+	let ideMcpPort: string | undefined;
 	let interactivePrompt: string | undefined;
 	const positionals: string[] = [];
 
@@ -296,6 +304,14 @@ export function parseAntigravityArgs(
 				processPerSession = true;
 				break;
 			}
+			case '--ide-mcp-port': {
+				const res = takeRequiredValue(inlineValue, i);
+				i = res.nextIndex;
+				if (res.value && res.value.trim().length > 0) {
+					ideMcpPort = res.value.trim();
+				}
+				break;
+			}
 			default: {
 				if (inlineValue === undefined && VALUE_TAKING_OPTIONS.has(flag) && i + 1 < args.length) {
 					i += 1;
@@ -322,6 +338,7 @@ export function parseAntigravityArgs(
 		logFile,
 		disableTelemetry,
 		processPerSession,
+		ideMcpPort,
 		initialPrompt,
 	};
 }
@@ -349,6 +366,9 @@ export function buildAcpSpawnArgs(
 	}
 	if (parsed.processPerSession) {
 		spawnArgs.push('--process-per-session');
+	}
+	if (parsed.ideMcpPort) {
+		spawnArgs.push('--ide-mcp-port', parsed.ideMcpPort);
 	}
 	if (parsed.logFile) {
 		spawnArgs.push('--log-file', parsed.logFile);

@@ -81,6 +81,7 @@ import {
 
 const EMIT_COALESCE_MS = 32;
 const ACP_PROTOCOL_VERSION = 1;
+const MAX_SESSION_LIST_PAGES = 50;
 
 const BUILTIN_ANTIGRAVITY_COMMANDS: readonly CommandSummary[] = [
 	{ name: 'new', description: 'Start a new Antigravity session' },
@@ -686,10 +687,7 @@ export class AntigravitySession implements HarnessSession {
 		let targetResumeId: string | undefined = openRequest.resumeSessionId;
 		if (openRequest.mode === 'continue' && this.agentCapabilities?.sessionCapabilities?.list) {
 			try {
-				const listRes = await client.request<AcpSessionListResponse>('session/list', {
-					cwd: this.parsedArgs.cwd,
-				});
-				const sessions = listRes.sessions ?? [];
+				const sessions = await this.fetchAllSessions(client);
 				this.sessionList = sessions.map((s) => this.toPublicSession(s));
 				if (sessions.length > 0) {
 					targetResumeId = sessions[0].sessionId;
@@ -1980,6 +1978,43 @@ export class AntigravitySession implements HarnessSession {
 		}
 	}
 
+	private async fetchAllSessions(client: AcpClient): Promise<AcpSessionInfo[]> {
+		const collected: AcpSessionInfo[] = [];
+		const seenSessionIds = new Set<string>();
+		const seenCursors = new Set<string>();
+		let cursor: string | undefined;
+
+		for (let page = 0; page < MAX_SESSION_LIST_PAGES; page++) {
+			if (this.disposed) {
+				break;
+			}
+			const params: Record<string, unknown> = { cwd: this.parsedArgs.cwd };
+			if (cursor) {
+				params.cursor = cursor;
+			}
+			const response = await client.request<AcpSessionListResponse>('session/list', params);
+			for (const session of response?.sessions ?? []) {
+				if (!session?.sessionId || seenSessionIds.has(session.sessionId)) {
+					continue;
+				}
+				seenSessionIds.add(session.sessionId);
+				collected.push(session);
+			}
+
+			const nextCursor =
+				typeof response?.nextCursor === 'string' && response.nextCursor.trim().length > 0
+					? response.nextCursor
+					: undefined;
+			if (!nextCursor || seenCursors.has(nextCursor)) {
+				break;
+			}
+			seenCursors.add(nextCursor);
+			cursor = nextCursor;
+		}
+
+		return collected;
+	}
+
 	private async handleListSessions(): Promise<void> {
 		if (!this.client) {
 			return;
@@ -1990,10 +2025,8 @@ export class AntigravitySession implements HarnessSession {
 			return;
 		}
 		try {
-			const response = await this.client.request<AcpSessionListResponse>('session/list', {
-				cwd: this.parsedArgs.cwd,
-			});
-			this.sessionList = (response.sessions ?? []).map((s) => this.toPublicSession(s));
+			const sessions = await this.fetchAllSessions(this.client);
+			this.sessionList = sessions.map((s) => this.toPublicSession(s));
 			this.flushEmit();
 		} catch (err) {
 			this.pushNotice('error', err instanceof Error ? err.message : String(err));
