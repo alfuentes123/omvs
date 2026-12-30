@@ -39,6 +39,8 @@ let cost = 0.0012;
 let contextTokens = 4200;
 let messages = [];
 let steeredMessages = [];
+let followUpMessages = [];
+let unexpectedUiResponses = [];
 let abortedCount = 0;
 let pendingUiResolvers = new Map();
 
@@ -133,6 +135,8 @@ rl.on('line', (line) => {
 		if (resolver) {
 			pendingUiResolvers.delete(msg.id);
 			resolver(msg);
+		} else {
+			unexpectedUiResponses.push(msg);
 		}
 		return;
 	}
@@ -202,11 +206,11 @@ rl.on('line', (line) => {
 			goal = null;
 			respond(id, 'new_session', { cancelled: false });
 			return;
-		case 'fork':
-			sessionId = 'omp-sess-forked';
-			respond(id, 'fork', { cancelled: false });
-			return;
 		case 'switch_session':
+			if (typeof msg.sessionPath !== 'string' || !msg.sessionPath) {
+				respond(id, 'switch_session', undefined, 'sessionPath is required');
+				return;
+			}
 			sessionId = 'omp-sess-resumed';
 			sessionName = 'Resumed Session';
 			messages = [
@@ -223,7 +227,29 @@ rl.on('line', (line) => {
 			return;
 		case 'steer':
 			steeredMessages.push(msg.message);
+			if (msg.message === 'trigger-cancel-ui') {
+				send({
+					type: 'extension_ui_request',
+					id: 'ui-cancel-frame',
+					method: 'cancel',
+					targetId: 'ui-cancel-target',
+				});
+				send({
+					type: 'tool_execution_end',
+					toolCallId: 'tc-cancel',
+					toolName: 'bash',
+					result: { content: [{ type: 'text', text: 'cancelled' }] },
+					isError: true,
+				});
+				isStreaming = false;
+				send({ type: 'agent_end', messages: [] });
+			}
 			respond(id, 'steer');
+			return;
+		case 'follow_up':
+			followUpMessages.push(msg.message);
+			send({ type: 'command_output', text: 'FOLLOW_UP_QUEUED:' + msg.message });
+			respond(id, 'follow_up');
 			return;
 		case 'abort':
 			abortedCount += 1;
@@ -332,6 +358,46 @@ rl.on('line', (line) => {
 				send({ type: 'message_start', message: { role: 'assistant', content: [] } });
 				send({ type: 'message_update', assistantMessageEvent: { type: 'text_start' } });
 				send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Working...' } });
+				return;
+			}
+			if (text === 'run-cancelled-ui') {
+				isStreaming = true;
+				respond(id, 'prompt');
+				send({ type: 'agent_start' });
+				send({ type: 'tool_execution_start', toolCallId: 'tc-cancel', toolName: 'bash', args: { command: 'sleep 1' } });
+				send({
+					type: 'extension_ui_request',
+					id: 'ui-cancel-target',
+					method: 'select',
+					title: 'Allow tool: bash',
+					options: ['Approve', 'Deny'],
+					approval: true,
+					toolCallId: 'tc-cancel',
+				});
+				return;
+			}
+			if (text === '/trigger-cancel-ui') {
+				send({
+					type: 'extension_ui_request',
+					id: 'ui-cancel-frame',
+					method: 'cancel',
+					targetId: 'ui-cancel-target',
+				});
+				send({
+					type: 'tool_execution_end',
+					toolCallId: 'tc-cancel',
+					toolName: 'bash',
+					result: { content: [{ type: 'text', text: 'cancelled' }] },
+					isError: true,
+				});
+				isStreaming = false;
+				send({ type: 'agent_end', messages: [] });
+				respond(id, 'prompt', { agentInvoked: false });
+				return;
+			}
+			if (text === '/check-unexpected-ui') {
+				send({ type: 'command_output', text: 'UNEXPECTED_UI_COUNT:' + unexpectedUiResponses.length });
+				respond(id, 'prompt', { agentInvoked: false });
 				return;
 			}
 			respond(id, 'prompt', { agentInvoked: false });
@@ -443,7 +509,7 @@ suite('ompSession', () => {
 				'xhigh',
 			]);
 			assert.strictEqual(ready.activeApprovalPolicy?.name, 'default');
-			assert.strictEqual(ready.capabilities?.canForkSession, true);
+			assert.strictEqual(ready.capabilities?.canForkSession, false);
 			assert.strictEqual(ready.capabilities?.canRenameSession, true);
 			assert.strictEqual(ready.capabilities?.canCycleMode, true);
 			assert.strictEqual(ready.capabilities?.supportsSteer, true);
@@ -547,12 +613,14 @@ suite('ompSession', () => {
 				)
 			);
 
-			// Session rename, fork, compact, list, resume, and new
+			// Session rename, disabled fork, compact, resume-without-listing, and new
 			await session.handleAction({ type: 'renameSession', title: 'My OMP Session' });
 			assert.strictEqual(latestState.title, 'My OMP Session');
 
 			await session.handleAction({ type: 'forkSession' });
-			assert.strictEqual(latestState.sessionId, 'omp-sess-forked');
+			assert.ok(
+				latestState.notices.some((n) => n.message.includes('forking is not supported'))
+			);
 
 			await session.handleAction({ type: 'compactSession' });
 			assert.ok(
@@ -561,10 +629,8 @@ suite('ompSession', () => {
 				)
 			);
 
-			await session.handleAction({ type: 'listSessions' });
-			assert.strictEqual(latestState.sessionList?.length, 1);
-
-			await session.handleAction({ type: 'resumeSession', sessionId: 'omp-sess-resumed' });
+			// Resume by ID prefix without opening listSessions first (resolves to sessionPath)
+			await session.handleAction({ type: 'sendPrompt', text: '/resume omp-sess-res' });
 			assert.strictEqual(latestState.sessionId, 'omp-sess-resumed');
 			assert.ok(
 				latestState.history.some(
@@ -684,6 +750,98 @@ suite('ompSession', () => {
 			assert.strictEqual(picking.sessionList?.[0].title, 'Saved Work');
 		} finally {
 			sub.dispose();
+			await session.dispose();
+		}
+	});
+
+	test('clears pending callback on method="cancel" extension_ui_request without replying', async function () {
+		this.timeout(10_000);
+
+		const session = new OmpSession({
+			tabId: 'tab-omp-4',
+			cwd: tempDir,
+			args: [],
+			hasUnderlyingTerminal: true,
+			extensionVersion: '0.0.1',
+			clientFactory: (opts) =>
+				new OmpRpcClient({
+					...opts,
+					spawnCommand: process.execPath,
+					spawnArgs: [mockScriptPath],
+					env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+				}),
+		});
+
+		try {
+			await session.start();
+			await waitForState(session, (s) => s.status === 'ready');
+
+			await session.handleAction({ type: 'sendPrompt', text: 'run-cancelled-ui' });
+			await waitForState(
+				session,
+				(s) => s.activeCallbacks.length === 1 && s.activeCallbacks[0].callbackId === 'ui-cancel-target'
+			);
+
+			await session.handleAction({ type: 'sendPrompt', text: 'trigger-cancel-ui' });
+
+			const cleared = await waitForState(
+				session,
+				(s) => !s.isRunning && s.activeCallbacks.length === 0
+			);
+			assert.strictEqual(cleared.activeCallbacks.length, 0);
+
+			await session.handleAction({ type: 'sendPrompt', text: '/check-unexpected-ui' });
+			const checked = await waitForState(
+				session,
+				(s) =>
+					s.history.some(
+						(e) =>
+							e.type === 'message' &&
+							e.role === 'assistant' &&
+							e.content[0]?.type === 'text' &&
+							e.content[0].text.includes('UNEXPECTED_UI_COUNT:0')
+					)
+			);
+			assert.ok(checked);
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	test('queues additional positional startup prompts as separate follow-up turns', async function () {
+		this.timeout(10_000);
+
+		const session = new OmpSession({
+			tabId: 'tab-omp-5',
+			cwd: tempDir,
+			args: ['run-long-turn', 'Follow-up turn'],
+			hasUnderlyingTerminal: false,
+			extensionVersion: '0.0.1',
+			clientFactory: (opts) =>
+				new OmpRpcClient({
+					...opts,
+					spawnCommand: process.execPath,
+					spawnArgs: [mockScriptPath],
+					env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+				}),
+		});
+
+		try {
+			await session.start();
+			const queued = await waitForState(
+				session,
+				(s) =>
+					s.history.some(
+						(e) =>
+							e.type === 'message' &&
+							e.role === 'assistant' &&
+							e.content[0]?.type === 'text' &&
+							e.content[0].text.includes('FOLLOW_UP_QUEUED:Follow-up turn')
+					)
+			);
+			assert.ok(queued);
+			await session.handleAction({ type: 'interruptTurn' });
+		} finally {
 			await session.dispose();
 		}
 	});

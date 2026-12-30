@@ -273,12 +273,14 @@ export interface OmpExtensionUiRequest {
 		| 'input'
 		| 'editor'
 		| 'form'
+		| 'cancel'
 		| 'notify'
 		| 'setStatus'
 		| 'setWidget'
 		| 'setTitle'
 		| 'set_editor_text'
 		| string;
+	targetId?: string;
 	title?: string;
 	message?: string;
 	options?: string[];

@@ -10,6 +10,7 @@ export interface ParsedOmpArgs {
 	readonly profile?: string;
 	readonly goal?: string;
 	readonly initialPrompt?: string;
+	readonly initialPrompts: string[];
 	readonly forwardedFlags: string[];
 }
 
@@ -66,6 +67,7 @@ const NON_INTERACTIVE_SUBCOMMANDS = new Set([
 	'help',
 	'if-bench',
 	'images',
+	'img',
 	'install',
 	'join',
 	'login',
@@ -73,6 +75,7 @@ const NON_INTERACTIVE_SUBCOMMANDS = new Set([
 	'mv',
 	'play',
 	'plugin',
+	'plugins',
 	'predict',
 	'ps',
 	'read',
@@ -88,6 +91,7 @@ const NON_INTERACTIVE_SUBCOMMANDS = new Set([
 	'shell',
 	'size-bench',
 	'skill',
+	'skills',
 	'spot',
 	'ssh',
 	'stats',
@@ -101,6 +105,7 @@ const NON_INTERACTIVE_SUBCOMMANDS = new Set([
 	'version',
 	'wm-bench',
 	'worktree',
+	'wt',
 	'zsh',
 ]);
 
@@ -154,7 +159,7 @@ const VALUE_TAKING_OPTIONS = new Set([
 	'--approval-mode',
 ]);
 
-const OPTIONAL_VALUE_OPTIONS = new Set(['-r', '--resume', '--session']);
+const OPTIONAL_VALUE_OPTIONS = new Set(['-r', '--resume', '--session', '--restore']);
 
 const FORWARDED_VALUE_OPTIONS = new Set([
 	'--model',
@@ -216,6 +221,7 @@ const FORWARDED_BOOLEAN_OPTIONS = new Set([
 	'--no-context-files',
 	'--no-title',
 	'--auto-approve',
+	'--yolo',
 ]);
 
 const TUI_ONLY_VALUE_OPTIONS = new Set(['--spinner-interval', '--max-fps', '--motion', '--prepaint']);
@@ -234,6 +240,9 @@ export function isInteractiveOmpInvocation(args: readonly string[]): boolean {
 		const arg = args[i];
 
 		if (afterDoubleDash) {
+			if (arg.startsWith('@') && arg.length > 1) {
+				return false;
+			}
 			continue;
 		}
 
@@ -272,6 +281,10 @@ export function isInteractiveOmpInvocation(args: readonly string[]): boolean {
 			if (NON_INTERACTIVE_SUBCOMMANDS.has(arg.toLowerCase())) {
 				return false;
 			}
+		}
+
+		if (arg.startsWith('@') && arg.length > 1) {
+			return false;
 		}
 	}
 
@@ -382,15 +395,22 @@ export function parseOmpArgs(args: readonly string[], baseCwd: string): ParsedOm
 				}
 				break;
 			}
-			case '--fork':
-			case '--restore': {
+			case '--fork': {
 				const res = takeRequiredValue(inlineValue, i);
 				i = res.nextIndex;
 				const value = res.value?.trim();
 				if (value) {
-					mode = flag === '--fork' ? 'fork' : 'restore';
+					mode = 'fork';
 					resumeTarget = value;
 				}
+				break;
+			}
+			case '--restore': {
+				const res = takeOptionalValue(inlineValue, i);
+				i = res.nextIndex;
+				const value = res.value?.trim();
+				mode = 'restore';
+				resumeTarget = value || undefined;
 				break;
 			}
 			case '--goal': {
@@ -446,7 +466,7 @@ export function parseOmpArgs(args: readonly string[], baseCwd: string): ParsedOm
 		}
 	}
 
-	const positionalPrompt = positionals.join(' ').trim();
+	const initialPrompts = positionals.map((p) => p.trim()).filter((p) => p.length > 0);
 	const sessionDir =
 		sessionDirValue !== undefined && sessionDirValue.trim().length > 0
 			? resolvePath(sessionDirValue, cwd)
@@ -459,7 +479,8 @@ export function parseOmpArgs(args: readonly string[], baseCwd: string): ParsedOm
 		sessionDir,
 		profile,
 		goal,
-		initialPrompt: positionalPrompt || undefined,
+		initialPrompt: initialPrompts[0],
+		initialPrompts,
 		forwardedFlags,
 	};
 }
@@ -493,6 +514,8 @@ export function buildOmpRpcSpawnArgs(
 		case 'restore': {
 			if (parsed.resumeTarget) {
 				spawnArgs.push('--restore', parsed.resumeTarget);
+			} else {
+				spawnArgs.push('--restore');
 			}
 			break;
 		}

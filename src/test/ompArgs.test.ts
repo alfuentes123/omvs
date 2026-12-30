@@ -64,6 +64,7 @@ suite('ompArgs', () => {
 			'help',
 			'if-bench',
 			'images',
+			'img',
 			'install',
 			'join',
 			'login',
@@ -71,6 +72,7 @@ suite('ompArgs', () => {
 			'mv',
 			'play',
 			'plugin',
+			'plugins',
 			'predict',
 			'ps',
 			'read',
@@ -86,6 +88,7 @@ suite('ompArgs', () => {
 			'shell',
 			'size-bench',
 			'skill',
+			'skills',
 			'spot',
 			'ssh',
 			'stats',
@@ -99,12 +102,28 @@ suite('ompArgs', () => {
 			'version',
 			'wm-bench',
 			'worktree',
+			'wt',
 			'zsh',
 		]) {
 			assert.strictEqual(
 				isInteractiveOmpInvocation([subcommand]),
 				false,
 				`Expected subcommand "${subcommand}" to pass through`
+			);
+		}
+	});
+
+	test('isInteractiveOmpInvocation lets @file attachment invocations pass through', () => {
+		for (const args of [
+			['@prompt.md'],
+			['@prompt.md', 'summarize this'],
+			['--model', 'opus', '@image.png', 'describe'],
+			['--', '@notes.txt'],
+		]) {
+			assert.strictEqual(
+				isInteractiveOmpInvocation(args),
+				false,
+				`Expected "${args.join(' ')}" with @file attachment to pass through`
 			);
 		}
 	});
@@ -120,12 +139,16 @@ suite('ompArgs', () => {
 			['-r'],
 			['--resume', 'abc'],
 			['--fork', 'abc'],
+			['--restore'],
 			['--restore', 'abc'],
+			['--restore', '--model', 'opus'],
 			['--goal', 'read the repo'],
 			['--preset', 'deep'],
 			['--advisor'],
+			['--yolo'],
 			['--approval-mode', 'always-ask'],
 			['fix the bug'],
+			['first turn', 'second turn'],
 			['--', 'help'],
 		]) {
 			assert.strictEqual(
@@ -136,7 +159,7 @@ suite('ompArgs', () => {
 		}
 	});
 
-	test('parseOmpArgs resolves paths, extracts goal, and captures positional prompts', () => {
+	test('parseOmpArgs resolves paths, extracts goal, and preserves separate positional prompts', () => {
 		const baseCwd = path.resolve('repo');
 		const parsed = parseOmpArgs(
 			[
@@ -149,8 +172,8 @@ suite('ompArgs', () => {
 				'../session-data',
 				'--goal',
 				'  read the repo  ',
-				'fix',
-				'the bug',
+				'first task',
+				'second task',
 			],
 			baseCwd
 		);
@@ -159,7 +182,8 @@ suite('ompArgs', () => {
 		assert.strictEqual(parsed.cwd, expectedCwd);
 		assert.strictEqual(parsed.sessionDir, path.resolve(expectedCwd, '../session-data'));
 		assert.strictEqual(parsed.goal, 'read the repo');
-		assert.strictEqual(parsed.initialPrompt, 'fix the bug');
+		assert.strictEqual(parsed.initialPrompt, 'first task');
+		assert.deepStrictEqual(parsed.initialPrompts, ['first task', 'second task']);
 		assert.deepStrictEqual(parsed.forwardedFlags, [
 			'--add-dir',
 			path.resolve(baseCwd, '../shared'),
@@ -196,6 +220,15 @@ suite('ompArgs', () => {
 		const restored = parseOmpArgs(['--restore', 'restore-123'], baseCwd);
 		assert.strictEqual(restored.mode, 'restore');
 		assert.strictEqual(restored.resumeTarget, 'restore-123');
+
+		const bareRestore = parseOmpArgs(['--restore'], baseCwd);
+		assert.strictEqual(bareRestore.mode, 'restore');
+		assert.strictEqual(bareRestore.resumeTarget, undefined);
+
+		const bareRestoreWithFlag = parseOmpArgs(['--restore', '--model', 'opus'], baseCwd);
+		assert.strictEqual(bareRestoreWithFlag.mode, 'restore');
+		assert.strictEqual(bareRestoreWithFlag.resumeTarget, undefined);
+		assert.deepStrictEqual(bareRestoreWithFlag.forwardedFlags, ['--model', 'opus']);
 	});
 
 	test('parseOmpArgs extracts profile, skips TUI flags, and forwards runtime flags', () => {
@@ -226,19 +259,19 @@ suite('ompArgs', () => {
 				'--approval-mode',
 				'always-ask',
 				'--auto-approve',
+				'--yolo',
 				'--only-mcp',
 				'github',
 				'--skills',
 				'alpha,beta',
-				'fix',
-				'the',
-				'bug',
+				'fix the bug',
 			],
 			baseCwd
 		);
 
 		assert.strictEqual(parsed.profile, 'work');
 		assert.strictEqual(parsed.initialPrompt, 'fix the bug');
+		assert.deepStrictEqual(parsed.initialPrompts, ['fix the bug']);
 		assert.deepStrictEqual(parsed.forwardedFlags, [
 			'--profile',
 			'work',
@@ -258,6 +291,7 @@ suite('ompArgs', () => {
 			'--approval-mode',
 			'always-ask',
 			'--auto-approve',
+			'--yolo',
 			'--only-mcp',
 			'github',
 			'--skills',
@@ -273,6 +307,7 @@ suite('ompArgs', () => {
 			{ args: ['--continue'], modeArgs: ['--continue'] },
 			{ args: ['--resume', 'abc'], modeArgs: ['--resume', 'abc'] },
 			{ args: ['--fork', 'fork-123'], modeArgs: ['--fork', 'fork-123'] },
+			{ args: ['--restore'], modeArgs: ['--restore'] },
 			{ args: ['--restore', 'restore-123'], modeArgs: ['--restore', 'restore-123'] },
 		];
 

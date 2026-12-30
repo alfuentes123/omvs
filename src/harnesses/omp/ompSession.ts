@@ -1,3 +1,4 @@
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type {
 	HarnessAction,
@@ -112,7 +113,6 @@ type PendingUiInteraction =
 const BUILTIN_OMP_COMMANDS: readonly CommandSummary[] = [
 	{ name: 'new', description: 'Start a new OMP session' },
 	{ name: 'clear', description: 'Start a fresh session and clear conversation history' },
-	{ name: 'fork', description: 'Fork the current conversation into a parallel session' },
 	{ name: 'rename', description: 'Rename the current session', inputHint: '<title>' },
 	{ name: 'resume', description: 'Browse and resume a saved OMP session' },
 	{ name: 'compact', description: 'Compact conversation context', inputHint: '[focus instructions]' },
@@ -468,7 +468,7 @@ export class OmpSession implements HarnessSession {
 					await this.startNewSession();
 					return;
 				case 'forkSession':
-					await this.forkSession();
+					this.pushNotice('info', 'Session forking is not supported in OMP GUI.');
 					return;
 				case 'renameSession':
 					await this.renameSession(action.title);
@@ -571,8 +571,15 @@ export class OmpSession implements HarnessSession {
 
 			if (this.parsedArgs.goal) {
 				await this.sendPrompt(`/goal ${this.parsedArgs.goal}`);
-			} else if (this.parsedArgs.initialPrompt) {
-				await this.sendPrompt(this.parsedArgs.initialPrompt);
+			} else if (this.parsedArgs.initialPrompts.length > 0) {
+				await this.sendPrompt(this.parsedArgs.initialPrompts[0]);
+				for (const nextPrompt of this.parsedArgs.initialPrompts.slice(1)) {
+					if (this.isRunning) {
+						await this.sendFollowUp(nextPrompt);
+					} else {
+						await this.sendPrompt(nextPrompt);
+					}
+				}
 			}
 		} catch (err) {
 			if (this.disposed || this.client !== client) {
@@ -1256,6 +1263,10 @@ export class OmpSession implements HarnessSession {
 				this.openFormCallback(req);
 				return;
 			}
+			case 'cancel': {
+				this.clearCancelledUiInteraction(req.targetId ?? req.id);
+				return;
+			}
 			default: {
 				// Gracefully cancel unknown blocking extension dialogs so OMP never hangs.
 				void this.client?.sendExtensionUiResponse({
@@ -1607,6 +1618,35 @@ export class OmpSession implements HarnessSession {
 		this.emitState();
 	}
 
+	private clearCancelledUiInteraction(targetId: string): void {
+		const pending = this.pendingUiById.get(targetId);
+		if (!pending) {
+			return;
+		}
+		this.pendingUiById.delete(targetId);
+		this.activeCallbacks = this.activeCallbacks.filter((c) => c.callbackId !== targetId);
+		pending.callbackEntry.state = { status: 'cancelled', reason: 'Cancelled by OMP.' };
+		pending.callbackEntry.generationStatus = 'completed';
+
+		if (pending.kind === 'approval_select' && pending.toolCallId) {
+			const toolEntry = this.toolCallsById.get(pending.toolCallId);
+			if (
+				toolEntry &&
+				toolEntry.state.status === 'blocked' &&
+				toolEntry.state.callbackId === targetId
+			) {
+				toolEntry.detail.display.statusText = 'running';
+				toolEntry.state = {
+					status: 'running',
+					outputText: toolEntry.state.outputText,
+				};
+				toolEntry.updatedAt = Date.now();
+			}
+		}
+
+		this.emitState();
+	}
+
 	private async cancelUiInteraction(callbackId: string): Promise<void> {
 		const pending = this.pendingUiById.get(callbackId);
 		if (!pending) {
@@ -1690,9 +1730,6 @@ export class OmpSession implements HarnessSession {
 			case '/clear':
 				await this.startNewSession();
 				return true;
-			case '/fork':
-				await this.forkSession();
-				return true;
 			case '/rename':
 				if (!arg) {
 					// Forward bare `/rename` to OMP so it auto-generates a title!
@@ -1735,7 +1772,7 @@ export class OmpSession implements HarnessSession {
 						'- **`/modelpreset [list|save|switch|clear] [name]`**: Manage saved OMP model presets',
 						'- **`/advisor [on|off|status]`**: Toggle the OMP advisor runtime',
 						'- **`/followup <message>`**: Queue a follow-up prompt after the active turn',
-						'- **`/new`, `/clear`, `/fork`, `/rename <title>`, `/resume`, `/compact`**: Session controls',
+						'- **`/new`, `/clear`, `/rename <title>`, `/resume`, `/compact`**: Session controls',
 						'- Type `/` to search all available OMP built-in, extension, and custom commands.',
 					].join('\n')
 				);
@@ -1978,23 +2015,72 @@ export class OmpSession implements HarnessSession {
 		}
 	}
 
+	private resolveSessionTarget(
+		sessionIdOrPath: string
+	): { filePath: string; title?: string | null } | undefined {
+		const query = sessionIdOrPath.trim();
+		if (!query) {
+			return undefined;
+		}
+
+		const lookupStored = (): OmpStoredSession | undefined => {
+			const exact = this.storedSessionsById.get(query);
+			if (exact) {
+				return exact;
+			}
+			const lower = query.toLowerCase();
+			for (const candidate of this.storedSessionsById.values()) {
+				if (candidate.id.toLowerCase().startsWith(lower)) {
+					return candidate;
+				}
+			}
+			return undefined;
+		};
+
+		let stored = lookupStored();
+		if (!stored) {
+			this.refreshSessionList(false);
+			stored = lookupStored();
+		}
+		if (stored) {
+			return { filePath: stored.filePath, title: stored.title };
+		}
+
+		const candidatePath = path.isAbsolute(query)
+			? query
+			: path.resolve(this.parsedArgs.cwd, query);
+		try {
+			if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
+				return { filePath: candidatePath };
+			}
+		} catch {
+			// Ignore filesystem errors for non-path queries.
+		}
+
+		return undefined;
+	}
+
 	private async resumeSession(sessionId: string): Promise<void> {
 		if (!this.client) {
 			return;
 		}
-		const stored = this.storedSessionsById.get(sessionId);
-		const command = stored
-			? { type: 'switch_session', sessionPath: stored.filePath }
-			: { type: 'switch_session', sessionId };
+		const resolved = this.resolveSessionTarget(sessionId);
+		if (!resolved) {
+			this.pushNotice('error', `Could not find a saved OMP session matching "${sessionId.trim()}".`);
+			return;
+		}
 
-		const result = await this.client.sendCommand<{ cancelled?: boolean }>(command);
+		const result = await this.client.sendCommand<{ cancelled?: boolean }>({
+			type: 'switch_session',
+			sessionPath: resolved.filePath,
+		});
 		if (result?.cancelled) {
 			return;
 		}
 
 		this.resetConversationState();
-		if (stored?.title) {
-			this.sessionTitle = stored.title;
+		if (resolved.title) {
+			this.sessionTitle = resolved.title;
 		}
 		await this.syncInitialSessionState();
 		this.status = 'ready';
@@ -2016,20 +2102,6 @@ export class OmpSession implements HarnessSession {
 		await this.syncInitialSessionState();
 		this.status = 'ready';
 		this.emitState();
-	}
-
-	private async forkSession(): Promise<void> {
-		if (!this.client) {
-			return;
-		}
-		const result = await this.client.sendCommand<{ cancelled?: boolean }>({
-			type: 'fork',
-		});
-		if (result?.cancelled) {
-			return;
-		}
-		await this.syncInitialSessionState();
-		this.pushNotice('info', 'Forked session into a new branch.');
 	}
 
 	private async renameSession(title: string): Promise<void> {
@@ -2741,7 +2813,7 @@ export class OmpSession implements HarnessSession {
 			plans: plans.length > 0 ? plans : undefined,
 			configOptions: configOptions.length > 0 ? configOptions : undefined,
 			capabilities: {
-				canForkSession: true,
+				canForkSession: false,
 				canRenameSession: true,
 				canCycleMode: true,
 				supportsSteer: true,
