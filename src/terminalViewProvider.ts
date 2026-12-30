@@ -172,6 +172,14 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider, vscode.
 		});
 	}
 
+	public async newAntigravity(): Promise<void> {
+		await vscode.commands.executeCommand('omvs.terminalView.focus');
+		this.postOrQueueMessage({
+			type: 'requestNewTab',
+			harnessId: 'antigravity',
+		});
+	}
+
 	public async openSettingsView(): Promise<void> {
 		await vscode.commands.executeCommand('omvs.terminalView.focus');
 		this.postOrQueueMessage({ type: 'openSettingsView' });
@@ -496,9 +504,16 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider, vscode.
 		session.harnessId = definition.id;
 		session.harnessArgs = [...args];
 
-		const executablePath = vscode.workspace
-			.getConfiguration('omvs')
-			.get<string>('vibe.executablePath', '');
+		const omvsConfig = vscode.workspace.getConfiguration('omvs');
+		const executablePath = definition.executablePathSetting
+			? omvsConfig.get<string>(definition.executablePathSetting, '')
+			: '';
+		const rawExtraArgs = definition.extraArgsSetting
+			? omvsConfig.get<unknown>(definition.extraArgsSetting, [])
+			: [];
+		const extraArgs = Array.isArray(rawExtraArgs)
+			? rawExtraArgs.filter((item): item is string => typeof item === 'string')
+			: [];
 		const extensionVersion =
 			(this.context.extension.packageJSON as { version?: string } | undefined)?.version ??
 			'0.0.1';
@@ -510,6 +525,7 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider, vscode.
 			hasUnderlyingTerminal: Boolean(session.pty && !session.exited),
 			extensionVersion,
 			executablePath,
+			extraArgs,
 		});
 
 		session.harnessSession = harnessSession;

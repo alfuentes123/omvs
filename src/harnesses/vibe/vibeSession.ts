@@ -1239,6 +1239,9 @@ export class VibeSession implements HarnessSession {
 
 		return {
 			harnessId: this.id,
+			displayName: 'Mistral Vibe',
+			settingsQuery: 'omvs.vibe.executablePath',
+			composerPlaceholder: 'Ask Mistral Vibe… (type / for commands)',
 			status: this.status,
 			cwd: this.parsedArgs.cwd,
 			sessionId: this.sessionId,
@@ -1260,6 +1263,9 @@ export class VibeSession implements HarnessSession {
 			skills: runtime?.skills ?? [],
 			stats: this.statsOverride ?? runtime?.stats,
 			contextWindow: this.contextWindowOverride ?? runtime?.contextWindow ?? 0,
+			capabilities: {
+				supportsSteer: true,
+			},
 			validationWarnings: runtime?.config.validationWarnings ?? [],
 			notices: [...this.notices],
 			trustDetails: this.trustDetails,
@@ -1327,6 +1333,7 @@ export const vibeHarnessDefinition: HarnessDefinition = {
 	id: 'vibe',
 	displayName: 'Mistral Vibe',
 	commandNames: ['vibe'],
+	executablePathSetting: 'vibe.executablePath',
 	shouldInterceptArgs: isInteractiveVibeInvocation,
 	createSession: (options) => new VibeSession(options),
 };

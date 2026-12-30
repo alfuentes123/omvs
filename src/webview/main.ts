@@ -62,13 +62,17 @@ let tabIdSeq = 0;
 let launchOptions: LaunchOption[] = [];
 let supportedHarnesses: SupportedHarnessInfo[] = [
 	{ id: 'vibe', displayName: 'Mistral Vibe', command: 'vibe' },
+	{ id: 'antigravity', displayName: 'Antigravity CLI', command: 'agy' },
 ];
 let extensionSettings: ExtensionSettingsState = {
 	enableHarnessGui: true,
 	showEmptyTerminal: true,
 	disabledHarnesses: [],
 	launchOptions: [],
-	allHarnesses: [{ id: 'vibe', displayName: 'Mistral Vibe', command: 'vibe' }],
+	allHarnesses: [
+		{ id: 'vibe', displayName: 'Mistral Vibe', command: 'vibe' },
+		{ id: 'antigravity', displayName: 'Antigravity CLI', command: 'agy' },
+	],
 };
 let settingsOpen = false;
 let appearanceConfig: TerminalAppearanceConfig = {
@@ -413,10 +417,15 @@ function exitHarnessMode(tab: TabState): void {
 }
 
 function updateTabFromHarnessState(tab: TabState, state: HarnessUiState): void {
-	tab.titleEl.textContent = state.title || 'Mistral Vibe';
-	tab.tabEl.title = `${state.title} — ${state.cwd}`;
+	const fallbackName = state.displayName || 'AI Harness';
+	tab.titleEl.textContent = state.title || fallbackName;
+	tab.tabEl.title = `${state.title || fallbackName} — ${state.cwd}`;
 
-	if (state.activeCallbacks.length > 0 || state.status === 'needs_trust') {
+	if (
+		state.activeCallbacks.length > 0 ||
+		state.status === 'needs_trust' ||
+		state.status === 'needs_auth'
+	) {
 		tab.statusDotEl.className = 'tab-status-dot blocked';
 	} else if (state.isRunning) {
 		tab.statusDotEl.className = 'tab-status-dot running';
