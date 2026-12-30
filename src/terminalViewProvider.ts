@@ -180,6 +180,14 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider, vscode.
 		});
 	}
 
+	public async newOpencode(): Promise<void> {
+		await vscode.commands.executeCommand('omvs.terminalView.focus');
+		this.postOrQueueMessage({
+			type: 'requestNewTab',
+			harnessId: 'opencode',
+		});
+	}
+
 	public async newOmp(): Promise<void> {
 		await vscode.commands.executeCommand('omvs.terminalView.focus');
 		this.postOrQueueMessage({

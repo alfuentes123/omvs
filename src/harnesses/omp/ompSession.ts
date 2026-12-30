@@ -2715,7 +2715,7 @@ export class OmpSession implements HarnessSession {
 			displayName: 'OMP',
 			settingsQuery: 'omvs.omp.executablePath',
 			composerPlaceholder: 'Ask OMP… (/ for commands, ! for bash, Shift+Tab for Plan mode)',
-			modeControlLabel: 'Mode (Shift+Tab to cycle)',
+			modeLabel: 'Mode (Shift+Tab to cycle)',
 			status: this.status,
 			cwd: this.parsedArgs.cwd,
 			sessionId: this.ompState.sessionId,

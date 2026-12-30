@@ -16,7 +16,7 @@ import type {
 	WorkspaceTrustDetails,
 } from './harnesses/vibe/wireTypes';
 
-export type HarnessId = 'vibe' | 'antigravity' | 'omp';
+export type HarnessId = 'vibe' | 'antigravity' | 'opencode' | 'omp';
 
 export interface LaunchOption {
 	name: string;
@@ -135,6 +135,8 @@ export interface HarnessStatusBadge {
 export interface HarnessUiCapabilities {
 	canForkSession?: boolean;
 	canRenameSession?: boolean;
+	canDeleteSession?: boolean;
+	canCompactSession?: boolean;
 	canCycleMode?: boolean;
 	supportsSteer?: boolean;
 }
@@ -144,7 +146,7 @@ export interface HarnessUiState {
 	displayName?: string;
 	settingsQuery?: string;
 	composerPlaceholder?: string;
-	modeControlLabel?: string;
+	modeLabel?: string;
 	status: HarnessUiStatus;
 	cwd: string;
 	sessionId?: string;
@@ -216,6 +218,7 @@ export type HarnessAction =
 	| { type: 'newSession' }
 	| { type: 'forkSession'; sessionId?: string }
 	| { type: 'renameSession'; sessionId?: string; title: string }
+	| { type: 'deleteSession'; sessionId: string }
 	| { type: 'compactSession'; extraInstructions?: string }
 	| { type: 'clearHistory' }
 	| { type: 'reloadConfig' }

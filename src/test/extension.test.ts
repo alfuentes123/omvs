@@ -17,6 +17,7 @@ suite('OMVS Extension Test Suite', () => {
 			'omvs.newTerminal',
 			'omvs.newVibe',
 			'omvs.newAntigravity',
+			'omvs.newOpencode',
 			'omvs.newOmp',
 			'omvs.focus',
 			'omvs.restart',
