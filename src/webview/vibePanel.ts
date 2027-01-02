@@ -1,6 +1,7 @@
 import type {
 	ApprovalCallbackDetail,
 	ApprovalDecisionType,
+	CommandSummary,
 	EffectDiff,
 	ElicitationCallbackDetail,
 	ElicitationFormField,
@@ -15,13 +16,7 @@ import type {
 	UserInputCallbackDetail,
 	WorkspaceTrustDecision,
 } from '../harnesses/vibe/wireTypes';
-import type {
-	HarnessAction,
-	HarnessConfigOption,
-	HarnessPlan,
-	HarnessUiState,
-	HarnessUsageCost,
-} from '../protocol';
+import type { HarnessAction, HarnessUiState } from '../protocol';
 import { renderMarkdown } from './markdown';
 
 export interface VibePanelHost {
@@ -38,16 +33,6 @@ interface SlashSuggestion {
 	readonly inputHint?: string;
 }
 
-const DEFAULT_VIBE_SLASH_COMMANDS: readonly SlashSuggestion[] = [
-	{ command: '/compact', description: 'Compact conversation context' },
-	{ command: '/clear', description: 'Clear conversation history' },
-	{ command: '/reload', description: 'Reload Vibe configuration' },
-	{ command: '/retry', description: 'Retry the last failed or interrupted turn' },
-	{ command: '/log', description: 'Show session log path' },
-	{ command: '/usage', description: 'Show account plan and usage' },
-	{ command: '/help', description: 'Show available commands' },
-];
-
 const APPROVAL_CHOICE_LABEL: Record<ApprovalDecisionType, { label: string; style: string }> = {
 	approve: { label: 'Approve', style: 'primary' },
 	approve_for_session: { label: 'Session', style: 'secondary' },
@@ -61,25 +46,6 @@ const TRUST_DECISION_LABEL: Record<WorkspaceTrustDecision, { label: string; styl
 	trust_repo: { label: 'Trust Repo', style: 'primary' },
 	decline: { label: 'Continue Untrusted', style: 'secondary' },
 };
-
-function formatTokens(count: number): string {
-	if (count >= 1_000_000) {
-		return `${(count / 1_000_000).toFixed(1)}M`;
-	}
-	if (count >= 1_000) {
-		return `${(count / 1_000).toFixed(1)}k`;
-	}
-	return String(count);
-}
-
-function formatUsageCost(cost: HarnessUsageCost): string {
-	if (cost.currency.toUpperCase() === 'USD') {
-		return cost.amount < 0.01 && cost.amount > 0
-			? `$${cost.amount.toFixed(4)}`
-			: `$${cost.amount.toFixed(2)}`;
-	}
-	return `${cost.amount.toFixed(2)} ${cost.currency}`;
-}
 
 function formatDurationMs(ms: number | undefined): string {
 	if (ms === undefined || ms <= 0) {
@@ -230,17 +196,10 @@ interface RenderedEntryCache {
 
 export class VibePanel {
 	private readonly root: HTMLDivElement;
-	private readonly contextBadgeEl: HTMLDivElement;
-	private readonly contextTextEl: HTMLSpanElement;
-	private readonly contextFillEl: HTMLDivElement;
-	private readonly costBadgeEl: HTMLSpanElement;
-	private readonly statusBadgesEl: HTMLDivElement;
 	private readonly sessionsBtn: HTMLButtonElement;
-	private readonly forkBtn: HTMLButtonElement;
 	private readonly rawTuiBtn: HTMLButtonElement;
 	private readonly sessionDrawerEl: HTMLDivElement;
 	private readonly bannersEl: HTMLDivElement;
-	private readonly planTrayEl: HTMLDivElement;
 	private readonly streamWrapEl: HTMLDivElement;
 	private readonly streamEl: HTMLDivElement;
 	private readonly jumpBottomBtn: HTMLButtonElement;
@@ -249,16 +208,13 @@ export class VibePanel {
 	private readonly composerInput: HTMLTextAreaElement;
 	private readonly primaryActionBtn: HTMLButtonElement;
 	private readonly stopBtn: HTMLButtonElement;
-	private readonly retryBtn: HTMLButtonElement;
 	private readonly modelSelect: HTMLSelectElement;
 	private readonly effortSelect: HTMLSelectElement;
-	private readonly policySelect: HTMLSelectElement;
 	private readonly agentSelect: HTMLSelectElement;
-	private readonly extraControlsEl: HTMLDivElement;
+	private readonly permissionSelect: HTMLSelectElement;
 
 	private state: HarnessUiState | undefined;
 	private sessionsOpen = false;
-	private plansCollapsed = false;
 	private autoScrollPinned = true;
 	private readonly expandedIds = new Set<string>();
 	private readonly entryCache = new Map<string, RenderedEntryCache>();
@@ -267,11 +223,7 @@ export class VibePanel {
 	private readonly questionDrafts = new Map<string, Map<number, QuestionDraft>>();
 	private readonly elicitationDrafts = new Map<string, Map<string, unknown>>();
 	private apiKeyDraft = '';
-	private renameDraft = '';
 	private lastCallbackSignature = '';
-	private lastPlanSignature = '';
-	private lastExtraControlsSignature = '';
-	private lastStatusBadgesSignature = '';
 	private slashSuggestions: SlashSuggestion[] = [];
 	private slashActiveIndex = 0;
 
@@ -289,26 +241,6 @@ export class VibePanel {
 		const headerActions = document.createElement('div');
 		headerActions.className = 'vibe-header-actions';
 
-		this.contextBadgeEl = document.createElement('div');
-		this.contextBadgeEl.className = 'vibe-context-badge';
-		this.contextBadgeEl.hidden = true;
-		this.contextTextEl = document.createElement('span');
-		this.contextTextEl.className = 'vibe-context-text';
-		const barTrack = document.createElement('div');
-		barTrack.className = 'vibe-context-bar';
-		this.contextFillEl = document.createElement('div');
-		this.contextFillEl.className = 'vibe-context-fill';
-		barTrack.append(this.contextFillEl);
-		this.contextBadgeEl.append(this.contextTextEl, barTrack);
-
-		this.costBadgeEl = document.createElement('span');
-		this.costBadgeEl.className = 'vibe-cost-badge';
-		this.costBadgeEl.hidden = true;
-
-		this.statusBadgesEl = document.createElement('div');
-		this.statusBadgesEl.className = 'vibe-status-badges';
-		this.statusBadgesEl.hidden = true;
-
 		this.sessionsBtn = this.makeHeaderBtn('Sessions', 'Browse & switch sessions', () => {
 			this.sessionsOpen = !this.sessionsOpen;
 			if (this.sessionsOpen) {
@@ -317,26 +249,11 @@ export class VibePanel {
 			this.renderSessionDrawer();
 		});
 
-		this.forkBtn = this.makeHeaderBtn('Fork', 'Fork current conversation into a parallel session', () => {
-			this.host.sendAction({ type: 'forkSession' });
-		});
-		this.forkBtn.hidden = true;
-
 		this.rawTuiBtn = this.makeHeaderBtn('Raw TUI', 'Switch to raw terminal TUI', () => {
 			this.host.switchToRawTui();
 		});
 
-		const headerLeft = document.createElement('div');
-		headerLeft.className = 'vibe-header-left';
-		headerLeft.append(
-			this.contextBadgeEl,
-			this.costBadgeEl,
-			this.statusBadgesEl,
-			this.sessionsBtn,
-			this.forkBtn
-		);
-
-		headerActions.append(headerLeft, this.rawTuiBtn);
+		headerActions.append(this.sessionsBtn, this.rawTuiBtn);
 		header.append(headerActions);
 
 		// Session drawer
@@ -344,14 +261,9 @@ export class VibePanel {
 		this.sessionDrawerEl.className = 'vibe-session-drawer';
 		this.sessionDrawerEl.hidden = true;
 
-		// Banners (trust / auth / warnings / notices / errors)
+		// Banners (trust / auth / notices / errors)
 		this.bannersEl = document.createElement('div');
 		this.bannersEl.className = 'vibe-banners';
-
-		// Live execution plan tray (Antigravity ACP plans)
-		this.planTrayEl = document.createElement('div');
-		this.planTrayEl.className = 'vibe-plan-tray';
-		this.planTrayEl.hidden = true;
 
 		// Conversation stream
 		this.streamWrapEl = document.createElement('div');
@@ -413,15 +325,6 @@ export class VibePanel {
 		const composerActions = document.createElement('div');
 		composerActions.className = 'vibe-composer-actions';
 
-		this.retryBtn = document.createElement('button');
-		this.retryBtn.type = 'button';
-		this.retryBtn.className = 'vibe-btn secondary';
-		this.retryBtn.textContent = 'Retry';
-		this.retryBtn.hidden = true;
-		this.retryBtn.addEventListener('click', () => {
-			this.host.sendAction({ type: 'retryTurn' });
-		});
-
 		this.stopBtn = document.createElement('button');
 		this.stopBtn.type = 'button';
 		this.stopBtn.className = 'vibe-btn danger';
@@ -439,10 +342,10 @@ export class VibePanel {
 			this.submitComposer();
 		});
 
-		composerActions.append(this.retryBtn, this.stopBtn, this.primaryActionBtn);
+		composerActions.append(this.stopBtn, this.primaryActionBtn);
 		composerBox.append(this.composerInput, composerActions);
 
-		// Controls strip (Model, Effort, Mode/Permissions, Agent, extra ACP config options)
+		// Controls strip (Model, Effort, Agent type, Permissions)
 		const controls = document.createElement('div');
 		controls.className = 'vibe-controls';
 
@@ -461,12 +364,12 @@ export class VibePanel {
 			this.host.sendAction({
 				type: 'setModel',
 				modelAlias,
-				reasoningEffort: nextEffort,
+				reasoningEffort: nextEffort || undefined,
 				sessionOnly: false,
 			});
 		});
 
-		this.effortSelect = this.makeControlSelect('Thinking effort');
+		this.effortSelect = this.makeControlSelect('Effort');
 		this.effortSelect.addEventListener('change', () => {
 			const reasoningEffort = this.effortSelect.value;
 			const modelAlias = this.state?.activeModel?.alias;
@@ -481,16 +384,7 @@ export class VibePanel {
 			});
 		});
 
-		this.policySelect = this.makeControlSelect('Mode / Approval policy');
-		this.policySelect.addEventListener('change', () => {
-			const policyName = this.policySelect.value;
-			if (!policyName) {
-				return;
-			}
-			this.host.sendAction({ type: 'setApprovalPolicy', policyName });
-		});
-
-		this.agentSelect = this.makeControlSelect('Agent');
+		this.agentSelect = this.makeControlSelect('Agent type');
 		this.agentSelect.hidden = true;
 		this.agentSelect.addEventListener('change', () => {
 			const agentName = this.agentSelect.value;
@@ -500,18 +394,27 @@ export class VibePanel {
 			this.host.sendAction({ type: 'setAgent', agentName });
 		});
 
-		this.extraControlsEl = document.createElement('div');
-		this.extraControlsEl.className = 'vibe-extra-controls';
-		this.extraControlsEl.hidden = true;
+		this.permissionSelect = this.makeControlSelect('Permissions');
+		this.permissionSelect.addEventListener('change', () => {
+			const policyName = this.permissionSelect.value;
+			if (!policyName) {
+				return;
+			}
+			this.host.sendAction({ type: 'setApprovalPolicy', policyName });
+		});
 
-		controls.append(this.modelSelect, this.effortSelect, this.policySelect, this.agentSelect);
-		footer.append(this.slashMenuEl, composerBox, controls, this.extraControlsEl);
+		controls.append(
+			this.modelSelect,
+			this.effortSelect,
+			this.agentSelect,
+			this.permissionSelect
+		);
+		footer.append(this.slashMenuEl, composerBox, controls);
 
 		this.root.append(
 			header,
 			this.sessionDrawerEl,
 			this.bannersEl,
-			this.planTrayEl,
 			this.streamWrapEl,
 			this.callbackTrayEl,
 			footer
@@ -524,7 +427,6 @@ export class VibePanel {
 		this.renderHeader(state);
 		this.renderSessionDrawer();
 		this.renderBanners(state);
-		this.renderPlans(state);
 		this.renderStream(state);
 		this.renderCallbacks(state);
 		this.renderFooter(state);
@@ -540,7 +442,7 @@ export class VibePanel {
 	}
 
 	private getDisplayName(state: HarnessUiState): string {
-		return state.displayName || 'Mistral Vibe';
+		return state.displayName || 'AI CLI';
 	}
 
 	private makeHeaderBtn(
@@ -568,57 +470,8 @@ export class VibePanel {
 	private renderHeader(state: HarnessUiState): void {
 		const displayName = this.getDisplayName(state);
 		this.rawTuiBtn.title = `Switch to raw ${displayName} terminal TUI`;
-
-		const contextTokens = state.stats?.contextTokens ?? 0;
-		const contextWindow = state.contextWindow;
-		if (contextWindow > 0) {
-			const pct = Math.min(100, Math.round((contextTokens / contextWindow) * 100));
-			this.contextBadgeEl.hidden = false;
-			this.contextTextEl.textContent = `${formatTokens(contextTokens)} / ${formatTokens(contextWindow)}`;
-			this.contextBadgeEl.title = `Context usage: ${contextTokens.toLocaleString()} / ${contextWindow.toLocaleString()} tokens (${pct}%)`;
-			this.contextFillEl.style.width = `${pct}%`;
-			this.contextFillEl.classList.toggle('warn', pct >= 75 && pct < 90);
-			this.contextFillEl.classList.toggle('high', pct >= 90);
-		} else {
-			this.contextBadgeEl.hidden = true;
-		}
-
-		if (state.usageCost && Number.isFinite(state.usageCost.amount) && state.usageCost.amount > 0) {
-			this.costBadgeEl.hidden = false;
-			this.costBadgeEl.textContent = formatUsageCost(state.usageCost);
-			this.costBadgeEl.title = `Cumulative session usage: ${formatUsageCost(state.usageCost)}`;
-		} else {
-			this.costBadgeEl.hidden = true;
-		}
-
-		const badges = state.statusBadges ?? [];
-		const badgeSig = JSON.stringify(badges);
-		if (badgeSig !== this.lastStatusBadgesSignature) {
-			this.lastStatusBadgesSignature = badgeSig;
-			if (badges.length === 0) {
-				this.statusBadgesEl.hidden = true;
-				this.statusBadgesEl.replaceChildren();
-			} else {
-				this.statusBadgesEl.hidden = false;
-				this.statusBadgesEl.replaceChildren();
-				for (const badge of badges) {
-					const pill = document.createElement('span');
-					pill.className = `vibe-status-badge ${badge.tone ?? 'neutral'}`;
-					pill.textContent = badge.label;
-					if (badge.title) {
-						pill.title = badge.title;
-					}
-					this.statusBadgesEl.append(pill);
-				}
-			}
-		}
-
 		this.sessionsBtn.disabled =
 			state.status === 'connecting' || state.status === 'error' || state.status === 'needs_auth';
-
-		const showFork = Boolean(state.capabilities?.canForkSession && state.sessionId);
-		this.forkBtn.hidden = !showFork;
-		this.forkBtn.disabled = state.status !== 'ready' || state.isRunning;
 	}
 
 	private renderSessionDrawer(): void {
@@ -653,35 +506,6 @@ export class VibePanel {
 		});
 		actions.append(newBtn);
 
-		if (state.capabilities?.canForkSession && state.sessionId && !forceShow) {
-			const forkBtn = document.createElement('button');
-			forkBtn.type = 'button';
-			forkBtn.className = 'vibe-btn secondary small';
-			forkBtn.textContent = 'Fork';
-			forkBtn.disabled = state.isRunning;
-			forkBtn.addEventListener('click', () => {
-				this.sessionsOpen = false;
-				this.renderSessionDrawer();
-				this.host.sendAction({ type: 'forkSession' });
-			});
-			actions.append(forkBtn);
-		}
-
-		if (state.capabilities?.canCompactSession && state.sessionId && !forceShow) {
-			const compactBtn = document.createElement('button');
-			compactBtn.type = 'button';
-			compactBtn.className = 'vibe-btn secondary small';
-			compactBtn.textContent = 'Compact';
-			compactBtn.title = 'Compact session context';
-			compactBtn.disabled = state.isRunning;
-			compactBtn.addEventListener('click', () => {
-				this.sessionsOpen = false;
-				this.renderSessionDrawer();
-				this.host.sendAction({ type: 'compactSession' });
-			});
-			actions.append(compactBtn);
-		}
-
 		if (!forceShow) {
 			const closeBtn = document.createElement('button');
 			closeBtn.type = 'button';
@@ -696,45 +520,6 @@ export class VibePanel {
 
 		drawerHeader.append(label, actions);
 		this.sessionDrawerEl.append(drawerHeader);
-
-		if (state.capabilities?.canRenameSession && state.sessionId && !forceShow) {
-			const renameForm = document.createElement('form');
-			renameForm.className = 'vibe-rename-form';
-
-			const renameInputId = `omvs-rename-${state.sessionId.slice(0, 8)}`;
-			const renameLabel = document.createElement('label');
-			renameLabel.htmlFor = renameInputId;
-			renameLabel.className = 'visually-hidden';
-			renameLabel.textContent = 'Rename current session';
-
-			const renameInput = document.createElement('input');
-			renameInput.id = renameInputId;
-			renameInput.type = 'text';
-			renameInput.className = 'vibe-callback-input';
-			renameInput.placeholder = 'Rename current session…';
-			renameInput.value = this.renameDraft || (state.title !== this.getDisplayName(state) ? state.title : '');
-			renameInput.addEventListener('input', () => {
-				this.renameDraft = renameInput.value;
-			});
-
-			const saveBtn = document.createElement('button');
-			saveBtn.type = 'submit';
-			saveBtn.className = 'vibe-btn secondary small';
-			saveBtn.textContent = 'Rename';
-
-			renameForm.addEventListener('submit', (event) => {
-				event.preventDefault();
-				const nextTitle = renameInput.value.trim();
-				if (!nextTitle) {
-					return;
-				}
-				this.renameDraft = '';
-				this.host.sendAction({ type: 'renameSession', title: nextTitle });
-			});
-
-			renameForm.append(renameLabel, renameInput, saveBtn);
-			this.sessionDrawerEl.append(renameForm);
-		}
 
 		const listEl = document.createElement('div');
 		listEl.className = 'vibe-session-list';
@@ -880,11 +665,13 @@ export class VibePanel {
 				card.append(progress);
 			}
 
+			const isApiKeyMethod = (m: { id: string; type?: string }): boolean =>
+				m.type === 'api_key' || m.id === 'gemini-api-key';
 			const nonApiMethods = state.authDetails.methods.filter(
-				(m) => m.id !== 'gemini-api-key' && m.type !== 'terminal'
+				(m) => !isApiKeyMethod(m) && m.type !== 'terminal'
 			);
 			const terminalMethods = state.authDetails.methods.filter((m) => m.type === 'terminal');
-			const apiKeyMethod = state.authDetails.methods.find((m) => m.id === 'gemini-api-key');
+			const apiKeyMethod = state.authDetails.methods.find(isApiKeyMethod);
 
 			for (const terminalMethod of terminalMethods) {
 				if (terminalMethod.description) {
@@ -919,11 +706,13 @@ export class VibePanel {
 				const apiForm = document.createElement('form');
 				apiForm.className = 'vibe-auth-apikey-form';
 
-				const inputId = 'omvs-agy-api-key';
+				const inputId = 'omvs-auth-api-key';
 				const label = document.createElement('label');
 				label.htmlFor = inputId;
 				label.className = 'vibe-banner-meta';
-				label.textContent = 'Gemini API key (leave empty to use GEMINI_API_KEY env):';
+				label.textContent =
+					apiKeyMethod.description ||
+					'API key (leave empty to use environment variable):';
 
 				const row = document.createElement('div');
 				row.className = 'vibe-auth-apikey-row';
@@ -1015,7 +804,7 @@ export class VibePanel {
 			settingsBtn.className = 'vibe-btn secondary small';
 			settingsBtn.textContent = 'Open Settings';
 			settingsBtn.addEventListener('click', () => {
-				this.host.openSettings(state.settingsQuery ?? 'omvs.vibe.executablePath');
+				this.host.openSettings(state.settingsQuery ?? 'omvs');
 			});
 
 			const tuiBtn = document.createElement('button');
@@ -1049,13 +838,6 @@ export class VibePanel {
 			this.bannersEl.append(retryBanner);
 		}
 
-		for (const warning of state.validationWarnings) {
-			const warnEl = document.createElement('div');
-			warnEl.className = 'vibe-banner warning';
-			warnEl.textContent = warning;
-			this.bannersEl.append(warnEl);
-		}
-
 		for (const notice of state.notices) {
 			const noticeEl = document.createElement('div');
 			noticeEl.className = `vibe-banner ${notice.level} dismissible`;
@@ -1077,121 +859,6 @@ export class VibePanel {
 			noticeEl.append(text, closeBtn);
 			this.bannersEl.append(noticeEl);
 		}
-	}
-
-	private renderPlans(state: HarnessUiState): void {
-		const plans = state.plans ?? [];
-		if (plans.length === 0) {
-			if (!this.planTrayEl.hidden) {
-				this.planTrayEl.hidden = true;
-				this.planTrayEl.replaceChildren();
-			}
-			this.lastPlanSignature = '';
-			return;
-		}
-
-		const sig = `${this.plansCollapsed ? '1' : '0'}:${JSON.stringify(plans)}`;
-		if (sig === this.lastPlanSignature && !this.planTrayEl.hidden) {
-			return;
-		}
-		this.lastPlanSignature = sig;
-		this.planTrayEl.hidden = false;
-		this.planTrayEl.replaceChildren();
-
-		const summaryText = this.summarizePlans(plans);
-
-		const toggleBtn = document.createElement('button');
-		toggleBtn.type = 'button';
-		toggleBtn.className = 'vibe-plan-toggle';
-		toggleBtn.setAttribute('aria-expanded', this.plansCollapsed ? 'false' : 'true');
-
-		const chevron = document.createElement('span');
-		chevron.className = 'vibe-disclosure-chevron';
-		chevron.textContent = this.plansCollapsed ? '▸' : '▾';
-
-		const label = document.createElement('span');
-		label.className = 'vibe-plan-title';
-		label.textContent = summaryText;
-
-		toggleBtn.append(chevron, label);
-		toggleBtn.addEventListener('click', () => {
-			this.plansCollapsed = !this.plansCollapsed;
-			this.lastPlanSignature = '';
-			if (this.state) {
-				this.renderPlans(this.state);
-			}
-		});
-		this.planTrayEl.append(toggleBtn);
-
-		if (this.plansCollapsed) {
-			return;
-		}
-
-		const body = document.createElement('div');
-		body.className = 'vibe-plan-body';
-
-		for (const plan of plans) {
-			if (plan.type === 'items') {
-				const list = document.createElement('ol');
-				list.className = 'vibe-plan-list';
-				for (const item of plan.entries) {
-					const li = document.createElement('li');
-					li.className = `vibe-plan-item status-${item.status}`;
-
-					const statusIcon = document.createElement('span');
-					statusIcon.className = 'vibe-plan-icon';
-					statusIcon.setAttribute('aria-hidden', 'true');
-					statusIcon.textContent =
-						item.status === 'completed'
-							? '✓'
-							: item.status === 'in_progress'
-								? '◉'
-								: '○';
-
-					const textSpan = document.createElement('span');
-					textSpan.className = 'vibe-plan-text';
-					textSpan.textContent = item.content;
-
-					li.append(statusIcon, textSpan);
-					if (item.priority) {
-						const prio = document.createElement('span');
-						prio.className = `vibe-plan-priority priority-${item.priority}`;
-						prio.textContent = item.priority;
-						li.append(prio);
-					}
-					list.append(li);
-				}
-				body.append(list);
-			} else if (plan.type === 'markdown') {
-				const mdWrap = document.createElement('div');
-				mdWrap.className = 'vibe-plan-markdown md-root';
-				if (plan.path) {
-					const pathBadge = document.createElement('div');
-					pathBadge.className = 'vibe-plan-path';
-					pathBadge.textContent = plan.path;
-					mdWrap.append(pathBadge);
-				}
-				mdWrap.append(renderMarkdown(plan.content, (code) => this.host.copyText(code)));
-				body.append(mdWrap);
-			}
-		}
-
-		this.planTrayEl.append(body);
-	}
-
-	private summarizePlans(plans: readonly HarnessPlan[]): string {
-		let total = 0;
-		let completed = 0;
-		for (const plan of plans) {
-			if (plan.type === 'items') {
-				total += plan.entries.length;
-				completed += plan.entries.filter((e) => e.status === 'completed').length;
-			}
-		}
-		if (total > 0) {
-			return `Plan · ${completed}/${total} completed`;
-		}
-		return plans.length === 1 ? 'Execution Plan' : `Execution Plans (${plans.length})`;
 	}
 
 	private renderStream(state: HarnessUiState): void {
@@ -2320,9 +1987,8 @@ export class VibePanel {
 		this.primaryActionBtn.disabled = !canSend;
 		this.primaryActionBtn.textContent = state.isRunning && canSteer ? 'Steer' : 'Send';
 		this.stopBtn.hidden = !state.isRunning;
-		this.retryBtn.hidden = !ready || state.isRunning || !state.canRetry;
 
-		// Models dropdown
+		// Model dropdown
 		this.syncSelectOptions(
 			this.modelSelect,
 			state.models.map((m) => ({
@@ -2334,39 +2000,18 @@ export class VibePanel {
 		this.modelSelect.hidden = state.models.length === 0;
 		this.modelSelect.disabled = !ready || state.models.length === 0;
 
-		// Thinking / effort dropdown
+		// Effort dropdown
 		const thinkingLevels = state.activeModel?.thinkingLevels ?? [];
 		this.syncSelectOptions(
 			this.effortSelect,
 			thinkingLevels.map((lvl) => ({
 				value: lvl,
-				label: `Effort: ${lvl}`,
+				label: `Effort: ${state.activeModel?.thinkingLevelLabels?.[lvl] || lvl}`,
 			})),
 			state.activeModel?.thinking
 		);
 		this.effortSelect.hidden = thinkingLevels.length === 0;
 		this.effortSelect.disabled = !ready || thinkingLevels.length === 0;
-
-		// Mode / approval policy dropdown
-		const modeLabel =
-			state.modeLabel ||
-			(state.harnessId === 'antigravity'
-				? 'Execution mode (Shift+Tab to cycle)'
-				: 'Approval policy');
-		this.policySelect.setAttribute('aria-label', modeLabel);
-		this.policySelect.title = modeLabel;
-		this.syncSelectOptions(
-			this.policySelect,
-			state.approvalPolicies.map((p) => ({
-				value: p.name,
-				label: p.displayName || p.name,
-			})),
-			state.activeApprovalPolicy?.name
-		);
-		this.policySelect.hidden = state.approvalPolicies.length === 0;
-		this.policySelect.disabled = !ready || state.approvalPolicies.length === 0;
-		const safety = state.activeApprovalPolicy?.safety ?? 'neutral';
-		this.policySelect.dataset.safety = safety;
 
 		// Agent dropdown (only shown when multiple top-level agents exist)
 		const topLevelAgents = state.agents.filter((a) => a.agentType === 'agent');
@@ -2385,81 +2030,22 @@ export class VibePanel {
 			this.agentSelect.hidden = true;
 		}
 
-		// Extra ACP config options (e.g., speed, boolean flags, context size)
-		this.renderExtraConfigOptions(state.configOptions ?? [], ready);
-	}
+		// Permissions dropdown
+		this.syncSelectOptions(
+			this.permissionSelect,
+			state.approvalPolicies.map((p) => ({
+				value: p.name,
+				label: p.displayName || p.name,
+			})),
+			state.activeApprovalPolicy?.name
+		);
+		this.permissionSelect.hidden = state.approvalPolicies.length === 0;
+		this.permissionSelect.disabled = !ready || state.approvalPolicies.length === 0;
+		const safety = state.activeApprovalPolicy?.safety ?? 'neutral';
+		this.permissionSelect.dataset.safety = safety;
 
-	private renderExtraConfigOptions(
-		options: readonly HarnessConfigOption[],
-		ready: boolean
-	): void {
-		if (options.length === 0) {
-			if (!this.extraControlsEl.hidden) {
-				this.extraControlsEl.hidden = true;
-				this.extraControlsEl.replaceChildren();
-			}
-			this.lastExtraControlsSignature = '';
-			return;
-		}
-
-		const sig = `${ready ? '1' : '0'}:${JSON.stringify(options)}`;
-		if (sig === this.lastExtraControlsSignature && !this.extraControlsEl.hidden) {
-			return;
-		}
-		this.lastExtraControlsSignature = sig;
-		this.extraControlsEl.hidden = false;
-		this.extraControlsEl.replaceChildren();
-
-		for (const opt of options) {
-			if (opt.type === 'select') {
-				const select = this.makeControlSelect(opt.name);
-				if (opt.description) {
-					select.title = `${opt.name}: ${opt.description}`;
-				}
-				this.syncSelectOptions(
-					select,
-					opt.options.map((choice) => ({
-						value: choice.value,
-						label: `${opt.name}: ${choice.name}`,
-					})),
-					opt.currentValue
-				);
-				select.disabled = !ready;
-				select.addEventListener('change', () => {
-					this.host.sendAction({
-						type: 'setConfigOption',
-						configId: opt.id,
-						value: select.value,
-					});
-				});
-				this.extraControlsEl.append(select);
-			} else if (opt.type === 'boolean') {
-				const toggleId = `omvs-cfg-${opt.id}`;
-				const label = document.createElement('label');
-				label.htmlFor = toggleId;
-				label.className = 'vibe-config-toggle';
-				if (opt.description) {
-					label.title = opt.description;
-				}
-
-				const checkbox = document.createElement('input');
-				checkbox.type = 'checkbox';
-				checkbox.id = toggleId;
-				checkbox.checked = opt.currentValue;
-				checkbox.disabled = !ready;
-				checkbox.addEventListener('change', () => {
-					this.host.sendAction({
-						type: 'setConfigOption',
-						configId: opt.id,
-						value: checkbox.checked,
-					});
-				});
-
-				const text = document.createElement('span');
-				text.textContent = opt.name;
-				label.append(checkbox, text);
-				this.extraControlsEl.append(label);
-			}
+		if (this.composerInput.value.startsWith('/') && !this.slashMenuEl.hidden) {
+			this.updateSlashMenu();
 		}
 	}
 
@@ -2490,35 +2076,25 @@ export class VibePanel {
 
 	private getAllSlashSuggestions(): SlashSuggestion[] {
 		const merged = new Map<string, SlashSuggestion>();
-		const builtins: readonly SlashSuggestion[] = this.state?.builtinCommands
-			? this.state.builtinCommands.map((c) => ({
-					command: c.name.startsWith('/') ? c.name : `/${c.name}`,
-					description: c.description,
-					inputHint: c.inputHint ?? undefined,
-				}))
-			: DEFAULT_VIBE_SLASH_COMMANDS;
-
-		for (const item of builtins) {
-			merged.set(item.command, item);
-		}
-		for (const cmd of this.state?.commands ?? []) {
-			const name = cmd.name.startsWith('/') ? cmd.name : `/${cmd.name}`;
-			if (!merged.has(name)) {
-				merged.set(name, {
-					command: name,
-					description: cmd.description,
-					inputHint: cmd.inputHint ?? undefined,
-				});
-			}
-		}
-		for (const skill of this.state?.skills ?? []) {
-			if (skill.userInvocable !== false && skill.enabled !== false) {
-				const name = `/${skill.name}`;
+		const addCommands = (list: readonly CommandSummary[] | undefined): void => {
+			for (const cmd of list ?? []) {
+				const trimmed = cmd.name.trim();
+				if (!trimmed) {
+					continue;
+				}
+				const name = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
 				if (!merged.has(name)) {
-					merged.set(name, { command: name, description: skill.description });
+					merged.set(name, {
+						command: name,
+						description: cmd.description,
+						inputHint: cmd.inputHint ?? undefined,
+					});
 				}
 			}
-		}
+		};
+
+		addCommands(this.state?.commands);
+		addCommands(this.state?.builtinCommands);
 		return [...merged.values()];
 	}
 
@@ -2530,9 +2106,20 @@ export class VibePanel {
 		}
 
 		const query = raw.toLowerCase();
-		this.slashSuggestions = this.getAllSlashSuggestions()
-			.filter((item) => item.command.toLowerCase().startsWith(query))
-			.slice(0, 8);
+		const needle = query.slice(1);
+		const prefixMatches: SlashSuggestion[] = [];
+		const substringMatches: SlashSuggestion[] = [];
+
+		for (const item of this.getAllSlashSuggestions()) {
+			const cmd = item.command.toLowerCase();
+			if (cmd.startsWith(query)) {
+				prefixMatches.push(item);
+			} else if (needle.length > 0 && cmd.includes(needle)) {
+				substringMatches.push(item);
+			}
+		}
+
+		this.slashSuggestions = [...prefixMatches, ...substringMatches];
 
 		if (this.slashSuggestions.length === 0) {
 			this.closeSlashMenu();
@@ -2546,12 +2133,14 @@ export class VibePanel {
 
 	private renderSlashMenu(): void {
 		this.slashMenuEl.replaceChildren();
+		let activeBtn: HTMLButtonElement | undefined;
 		this.slashSuggestions.forEach((item, idx) => {
 			const btn = document.createElement('button');
 			btn.type = 'button';
 			btn.className = 'vibe-slash-item';
 			if (idx === this.slashActiveIndex) {
 				btn.classList.add('active');
+				activeBtn = btn;
 			}
 
 			const nameEl = document.createElement('span');
@@ -2566,8 +2155,13 @@ export class VibePanel {
 
 			btn.append(nameEl, descEl);
 			btn.addEventListener('mouseenter', () => {
+				if (this.slashActiveIndex === idx) {
+					return;
+				}
 				this.slashActiveIndex = idx;
-				this.renderSlashMenu();
+				const prev = this.slashMenuEl.querySelector('.vibe-slash-item.active');
+				prev?.classList.remove('active');
+				btn.classList.add('active');
 			});
 			btn.addEventListener('mousedown', (event) => {
 				event.preventDefault();
@@ -2575,6 +2169,7 @@ export class VibePanel {
 			});
 			this.slashMenuEl.append(btn);
 		});
+		activeBtn?.scrollIntoView?.({ block: 'nearest' });
 	}
 
 	private applySlashSuggestion(command: string): void {
@@ -2597,12 +2192,18 @@ export class VibePanel {
 			!event.ctrlKey &&
 			!event.metaKey &&
 			!event.altKey &&
-			this.state?.status === 'ready' &&
-			this.state?.capabilities?.canCycleMode
+			this.state?.status === 'ready'
 		) {
-			event.preventDefault();
-			this.host.sendAction({ type: 'cycleMode' });
-			return;
+			const topLevelAgents = this.state.agents.filter((a) => a.agentType === 'agent');
+			if (topLevelAgents.length > 1) {
+				event.preventDefault();
+				const currentIdx = topLevelAgents.findIndex(
+					(a) => a.name === this.state?.activeAgent?.name
+				);
+				const next = topLevelAgents[(currentIdx + 1) % topLevelAgents.length];
+				this.host.sendAction({ type: 'setAgent', agentName: next.name });
+				return;
+			}
 		}
 
 		if (!this.slashMenuEl.hidden && this.slashSuggestions.length > 0) {

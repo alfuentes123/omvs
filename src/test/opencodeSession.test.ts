@@ -427,6 +427,19 @@ rl.on('line', (line) => {
 		if (msg.params.configId === 'model') {
 			activeModel = String(msg.params.value);
 		} else if (msg.params.configId === 'effort') {
+			const effortConfig = makeConfigOptions().find((o) => o.id === 'effort');
+			const validValues = effortConfig ? effortConfig.options.map((o) => o.value) : [];
+			if (!validValues.includes(String(msg.params.value))) {
+				send({
+					jsonrpc: '2.0',
+					id: msg.id,
+					error: {
+						code: -32602,
+						message: 'Invalid effort value: ' + String(msg.params.value),
+					},
+				});
+				return;
+			}
 			activeEffort = String(msg.params.value);
 		} else if (msg.params.configId === 'mode') {
 			activeMode = String(msg.params.value);
@@ -819,7 +832,7 @@ suite('OpenCodeSession', () => {
 		});
 	}
 
-	test('initializes OpenCode capabilities, models, effort, primary agents, commands, and auto-approve toggle', async () => {
+	test('initializes OpenCode capabilities, models, effort, primary agents, commands, and approval policies', async () => {
 		const session = createSession();
 		try {
 			await session.start();
@@ -830,7 +843,6 @@ suite('OpenCodeSession', () => {
 
 			assert.strictEqual(ready.harnessId, 'opencode');
 			assert.strictEqual(ready.displayName, 'OpenCode');
-			assert.strictEqual(ready.modeLabel, 'Primary agent (Shift+Tab to cycle)');
 			assert.strictEqual(ready.activeModel?.alias, 'mistral/mistral-5-flash');
 			assert.deepStrictEqual(ready.activeModel?.thinkingLevels, [
 				'low',
@@ -838,29 +850,75 @@ suite('OpenCodeSession', () => {
 				'max',
 				'default',
 			]);
-			assert.strictEqual(ready.activeApprovalPolicy?.name, 'build');
-			assert.strictEqual(ready.approvalPolicies.length, 3);
-			assert.strictEqual(ready.capabilities?.canForkSession, true);
-			assert.strictEqual(ready.capabilities?.canDeleteSession, true);
-			assert.strictEqual(ready.capabilities?.canCompactSession, true);
-			assert.strictEqual(ready.capabilities?.canCycleMode, true);
-			assert.strictEqual(ready.capabilities?.supportsSteer, true);
-
-			const autoOpt = ready.configOptions?.find((o) => o.id === 'opencode:auto_approve');
-			if (!autoOpt || autoOpt.type !== 'boolean') {
-				assert.fail('Expected boolean opencode:auto_approve config option');
-			}
-			assert.strictEqual(autoOpt.currentValue, false);
-
-			// Cycle primary agent mode (build -> plan)
-			await session.handleAction({ type: 'cycleMode' });
-			const afterCycle = await waitForState(
-				session,
-				(s) => s.activeApprovalPolicy?.name === 'plan'
+			assert.deepStrictEqual(ready.activeModel?.thinkingLevelLabels, {
+				low: 'Low',
+				high: 'High',
+				max: 'Max',
+				default: 'Default',
+			});
+			assert.strictEqual(ready.activeAgent?.name, 'build');
+			assert.strictEqual(ready.activeAgent?.agentType, 'agent');
+			assert.strictEqual(ready.agents.length, 3);
+			assert.deepStrictEqual(
+				ready.agents.map((a) => a.name),
+				['build', 'plan', 'ask']
 			);
-			assert.strictEqual(afterCycle.activeApprovalPolicy?.safety, 'safe');
+			assert.ok(ready.agents.every((a) => a.agentType === 'agent'));
 
-			// Switch model & effort
+			assert.strictEqual(ready.approvalPolicies.length, 2);
+			assert.deepStrictEqual(
+				ready.approvalPolicies.map((p) => p.name),
+				['ask', 'auto']
+			);
+			assert.strictEqual(ready.activeApprovalPolicy?.name, 'ask');
+			assert.strictEqual(ready.activeApprovalPolicy?.safety, 'neutral');
+			assert.strictEqual(ready.capabilities?.canDeleteSession, true);
+			assert.strictEqual(ready.capabilities?.supportsSteer, true);
+			assert.ok(ready.builtinCommands?.some((c) => c.name === 'new'));
+
+			// Switch primary agent via setAgent (build -> plan)
+			await session.handleAction({ type: 'setAgent', agentName: 'plan' });
+			const afterAgent = await waitForState(
+				session,
+				(s) => s.activeAgent?.name === 'plan'
+			);
+			assert.strictEqual(afterAgent.activeAgent?.displayName, 'Plan');
+			assert.strictEqual(afterAgent.activeAgent?.agentType, 'agent');
+
+			// Switch model without reasoningEffort (undefined) — should not send invalid effort
+			await session.handleAction({
+				type: 'setModel',
+				modelAlias: 'google/gemini-4-neon',
+			});
+			const afterModelNoEffort = await waitForState(
+				session,
+				(s) => s.activeModel?.alias === 'google/gemini-4-neon'
+			);
+			assert.deepStrictEqual(afterModelNoEffort.activeModel?.thinkingLevels, [
+				'medium',
+				'high',
+				'default',
+			]);
+			assert.deepStrictEqual(afterModelNoEffort.activeModel?.thinkingLevelLabels, {
+				medium: 'Medium',
+				high: 'High',
+				default: 'Default',
+			});
+			assert.strictEqual(afterModelNoEffort.notices.length, 0);
+
+			// Switch model with empty reasoningEffort ('') — should not send invalid effort
+			await session.handleAction({
+				type: 'setModel',
+				modelAlias: 'mistral/mistral-5-flash',
+				reasoningEffort: '',
+			});
+			const afterModelEmptyEffort = await waitForState(
+				session,
+				(s) => s.activeModel?.alias === 'mistral/mistral-5-flash'
+			);
+			assert.strictEqual(afterModelEmptyEffort.notices.length, 0);
+
+			// Switch model & valid effort
 			await session.handleAction({
 				type: 'setModel',
 				modelAlias: 'google/gemini-4-neon',
@@ -877,12 +935,18 @@ suite('OpenCodeSession', () => {
 				'high',
 				'default',
 			]);
+			assert.deepStrictEqual(afterModel.activeModel?.thinkingLevelLabels, {
+				medium: 'Medium',
+				high: 'High',
+				default: 'Default',
+			});
+			assert.strictEqual(afterModel.notices.length, 0);
 		} finally {
 			await session.dispose();
 		}
 	});
 
-	test('handles retry metadata, child subagent updates, usage cost, and end-turn token usage', async () => {
+	test('handles retry metadata and child subagent updates', async () => {
 		const session = createSession();
 		try {
 			await session.start();
@@ -895,14 +959,11 @@ suite('OpenCodeSession', () => {
 
 			const finalState = await waitForState(
 				session,
-				(s) => !s.isRunning && s.title === 'Refactored Router' && s.contextWindow === 128000
+				(s) => !s.isRunning && s.title === 'Refactored Router'
 			);
 
 			// Retry status cleared after null update / prompt completion
 			assert.strictEqual(finalState.retrying, undefined);
-			assert.strictEqual(finalState.usageCost?.amount, 0.025);
-			assert.strictEqual(finalState.stats?.sessionPromptTokens, 2000);
-			assert.strictEqual(finalState.stats?.sessionCompletionTokens, 500);
 
 			// Child tool call labeled with subagent title
 			const toolEntry = finalState.history.find((e) => e.type === 'effect');
@@ -1006,7 +1067,7 @@ suite('OpenCodeSession', () => {
 		}
 	});
 
-	test('handles manual permission approvals and Auto-approve toggle', async () => {
+	test('handles manual permission approvals and Auto-approve policy', async () => {
 		const session = createSession();
 		try {
 			await session.start();
@@ -1043,12 +1104,17 @@ suite('OpenCodeSession', () => {
 			assert.strictEqual(editTool.state.status, 'completed');
 			assert.strictEqual(editTool.detail.diffs?.length, 1);
 
-			// Enable Auto-approve toggle and verify permission auto-resolves without blocking callback
+			// Switch approval policy to Auto-approve and verify permission auto-resolves without blocking callback
 			await session.handleAction({
-				type: 'setConfigOption',
-				configId: 'opencode:auto_approve',
-				value: true,
+				type: 'setApprovalPolicy',
+				policyName: 'auto',
 			});
+			const autoState = await waitForState(
+				session,
+				(s) => s.activeApprovalPolicy?.name === 'auto'
+			);
+			assert.strictEqual(autoState.activeApprovalPolicy?.safety, 'yolo');
+
 			await session.handleAction({
 				type: 'sendPrompt',
 				text: 'trigger-permission',
@@ -1081,7 +1147,7 @@ suite('OpenCodeSession', () => {
 			});
 			await elicitPromise;
 
-			await session.handleAction({ type: 'compactSession' });
+			await session.handleAction({ type: 'sendPrompt', text: '/compact' });
 			const compacted = await waitForState(
 				session,
 				(s) =>
@@ -1096,7 +1162,7 @@ suite('OpenCodeSession', () => {
 		}
 	});
 
-	test('paginates session/list, filters child sessions, forks, deletes, and retries worktree cwd on load', async () => {
+	test('paginates session/list, filters child sessions, deletes, and retries worktree cwd on load', async () => {
 		const session = createSession();
 		try {
 			await session.start();
@@ -1114,16 +1180,6 @@ suite('OpenCodeSession', () => {
 				listed.sessionList?.map((s) => s.id),
 				['ses_prev_1', 'ses_prev_2']
 			);
-
-			// Send a message, then fork and verify history is preserved
-			await session.handleAction({ type: 'sendPrompt', text: 'before fork' });
-			await waitForState(session, (s) => !s.isRunning && s.history.length >= 2);
-			await session.handleAction({ type: 'forkSession' });
-			const forked = await waitForState(
-				session,
-				(s) => s.sessionId !== undefined && s.sessionId.startsWith('ses_fork_')
-			);
-			assert.ok(forked.history.length >= 2);
 
 			// Delete a listed session
 			await session.handleAction({ type: 'deleteSession', sessionId: 'ses_prev_2' });

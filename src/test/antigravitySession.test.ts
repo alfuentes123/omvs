@@ -20,6 +20,18 @@ let sessionSeq = 0;
 let activeSessionId = '';
 let pendingPermissionPrompt = null;
 let pendingElicitationPrompt = null;
+let savedSessions = [
+	{
+		sessionId: 'agy-prev-1',
+		title: 'Previous Refactor',
+		updatedAt: '2026-12-29T12:00:00Z',
+	},
+	{
+		sessionId: 'agy-prev-2',
+		title: 'Older Bugfix',
+		updatedAt: '2026-12-28T10:00:00Z',
+	},
+];
 
 function send(msg) {
 	process.stdout.write(JSON.stringify(msg) + '\\n');
@@ -194,6 +206,7 @@ rl.on('line', (line) => {
 						promptCapabilities: { image: true, embeddedContext: true },
 						sessionCapabilities: {
 							list: {},
+							delete: {},
 							resume: {},
 							fork: {},
 							close: {},
@@ -236,20 +249,15 @@ rl.on('line', (line) => {
 			break;
 		}
 		case 'session/list': {
+			const cwd = msg.params.cwd || '/repo';
+			const withCwd = savedSessions.map((s) => ({ ...s, cwd }));
 			if (!msg.params.cursor) {
 				send({
 					jsonrpc: '2.0',
 					id: msg.id,
 					result: {
-						sessions: [
-							{
-								sessionId: 'agy-prev-1',
-								cwd: msg.params.cwd || '/repo',
-								title: 'Previous Refactor',
-								updatedAt: '2026-12-29T12:00:00Z',
-							},
-						],
-						nextCursor: 'page-2',
+						sessions: withCwd.slice(0, 1),
+						nextCursor: withCwd.length > 1 ? 'page-2' : null,
 					},
 				});
 			} else if (msg.params.cursor === 'page-2') {
@@ -257,20 +265,7 @@ rl.on('line', (line) => {
 					jsonrpc: '2.0',
 					id: msg.id,
 					result: {
-						sessions: [
-							{
-								sessionId: 'agy-prev-1',
-								cwd: msg.params.cwd || '/repo',
-								title: 'Previous Refactor',
-								updatedAt: '2026-12-29T12:00:00Z',
-							},
-							{
-								sessionId: 'agy-prev-2',
-								cwd: msg.params.cwd || '/repo',
-								title: 'Older Bugfix',
-								updatedAt: '2026-12-28T10:00:00Z',
-							},
-						],
+						sessions: withCwd,
 						nextCursor: null,
 					},
 				});
@@ -281,6 +276,12 @@ rl.on('line', (line) => {
 					result: { sessions: [] },
 				});
 			}
+			break;
+		}
+		case 'session/delete': {
+			const targetId = msg.params && msg.params.sessionId;
+			savedSessions = savedSessions.filter((s) => s.sessionId !== targetId);
+			send({ jsonrpc: '2.0', id: msg.id, result: {} });
 			break;
 		}
 		case 'session/load': {
@@ -503,7 +504,7 @@ suite('AntigravitySession & AcpClient', () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	test('drives full ACP lifecycle: configOptions, streaming, diffs, plans, permissions, elicitation, fork, rename, and load', async () => {
+	test('drives full ACP lifecycle: models, effort labels, agents, permissions, streaming, diffs, elicitation, load, and delete', async () => {
 		let latestState!: HarnessUiState;
 		const session = new AntigravitySession({
 			tabId: 'tab-agy-1',
@@ -535,33 +536,59 @@ suite('AntigravitySession & AcpClient', () => {
 			assert.strictEqual(ready.displayName, 'Antigravity CLI');
 			assert.strictEqual(ready.activeModel?.alias, 'gemini-neon');
 			assert.deepStrictEqual(ready.activeModel?.thinkingLevels, ['low', 'medium', 'high', 'extra']);
+			assert.deepStrictEqual(ready.activeModel?.thinkingLevelLabels, {
+				low: 'Low',
+				medium: 'Medium',
+				high: 'High',
+				extra: 'Extra',
+			});
+			assert.deepStrictEqual(
+				ready.approvalPolicies.map((p) => p.name),
+				['default', 'accept-edits', 'auto']
+			);
 			assert.strictEqual(ready.activeApprovalPolicy?.name, 'default');
-			assert.strictEqual(ready.capabilities?.canForkSession, true);
-			assert.strictEqual(ready.capabilities?.canRenameSession, true);
-			assert.strictEqual(ready.capabilities?.canCycleMode, true);
-			assert.strictEqual(ready.configOptions?.length, 1);
-			assert.strictEqual(ready.configOptions?.[0].id, 'fast_mode');
+			assert.deepStrictEqual(
+				ready.agents.map((a) => ({ name: a.name, displayName: a.displayName, agentType: a.agentType })),
+				[
+					{ name: 'default', displayName: 'Default', agentType: 'agent' },
+					{ name: 'plan', displayName: 'Plan', agentType: 'agent' },
+				]
+			);
+			assert.strictEqual(ready.activeAgent?.name, 'default');
+			assert.strictEqual(ready.capabilities?.canDeleteSession, true);
+			assert.strictEqual(ready.capabilities?.supportsSteer, true);
 
-			// Model, effort, mode cycling, and boolean config option
+			// Model & effort selection
 			await session.handleAction({ type: 'setModel', modelAlias: 'gemini-helium', reasoningEffort: 'medium' });
 			assert.strictEqual(latestState.activeModel?.alias, 'gemini-helium');
 			assert.strictEqual(latestState.activeModel?.thinking, 'medium');
+			assert.deepStrictEqual(latestState.activeModel?.thinkingLevelLabels, {
+				low: 'Low',
+				medium: 'Medium',
+				high: 'High',
+			});
 
-			await session.handleAction({ type: 'cycleMode' });
+			// Permission policy selection & switching to Plan agent and back restores previous permission policy
+			await session.handleAction({ type: 'setApprovalPolicy', policyName: 'accept-edits' });
+			assert.strictEqual(latestState.activeApprovalPolicy?.name, 'accept-edits');
+			assert.strictEqual(latestState.activeAgent?.name, 'default');
+
+			await session.handleAction({ type: 'setAgent', agentName: 'plan' });
+			assert.strictEqual(latestState.activeAgent?.name, 'plan');
 			assert.strictEqual(latestState.activeApprovalPolicy?.name, 'accept-edits');
 
-			await session.handleAction({ type: 'setConfigOption', configId: 'fast_mode', value: true });
-			assert.strictEqual(latestState.configOptions?.[0].currentValue, true);
+			await session.handleAction({ type: 'setAgent', agentName: 'default' });
+			assert.strictEqual(latestState.activeAgent?.name, 'default');
+			assert.strictEqual(latestState.activeApprovalPolicy?.name, 'accept-edits');
 
-			// Send prompt -> plan, thought, tool_call + blocking permission request
+			// Send prompt -> thought, tool_call + blocking permission request
 			const promptPromise = session.handleAction({ type: 'sendPrompt', text: 'Update app.ts' });
 
 			const blocked = await waitForState(
 				() => latestState,
-				(s) => s.activeCallbacks.length === 1 && s.plans?.length === 1
+				(s) => s.activeCallbacks.length === 1
 			);
 			assert.strictEqual(blocked.title, 'Edit App Config');
-			assert.strictEqual(blocked.plans?.[0].type, 'items');
 			const permCb = blocked.activeCallbacks[0];
 			assert.strictEqual(permCb.detail.kind, 'approval');
 			assert.strictEqual(permCb.detail.permissionOptions?.length, 3);
@@ -577,9 +604,8 @@ suite('AntigravitySession & AcpClient', () => {
 
 			const completed = await waitForState(
 				() => latestState,
-				(s) => !s.isRunning && s.contextWindow === 200000
+				(s) => !s.isRunning && s.history.some((h) => h.type === 'message' && h.role === 'assistant')
 			);
-			assert.strictEqual(completed.usageCost?.amount, 0.015);
 			const toolEntry = completed.history.find((h) => h.type === 'effect');
 			assert.ok(toolEntry && toolEntry.type === 'effect');
 			assert.strictEqual(toolEntry.state.status, 'completed');
@@ -613,18 +639,17 @@ suite('AntigravitySession & AcpClient', () => {
 					lastMsg.content[0].text.includes('"env":"prod"')
 			);
 
-			// Fork & rename session
-			const prevSessionId = latestState.sessionId;
-			await session.handleAction({ type: 'forkSession' });
-			assert.notStrictEqual(latestState.sessionId, prevSessionId);
-			await session.handleAction({ type: 'renameSession', title: 'Production Deploy Fork' });
-			assert.strictEqual(latestState.title, 'Production Deploy Fork');
-
-			// List (paginated via nextCursor) & load session with history replay
+			// List (paginated via nextCursor), delete non-active session, load session, then delete active session
 			await session.handleAction({ type: 'listSessions' });
 			assert.deepStrictEqual(
 				latestState.sessionList?.map((s) => s.id),
 				['agy-prev-1', 'agy-prev-2']
+			);
+
+			await session.handleAction({ type: 'deleteSession', sessionId: 'agy-prev-2' });
+			assert.deepStrictEqual(
+				latestState.sessionList?.map((s) => s.id),
+				['agy-prev-1']
 			);
 
 			await session.handleAction({ type: 'resumeSession', sessionId: 'agy-prev-1' });
@@ -633,6 +658,15 @@ suite('AntigravitySession & AcpClient', () => {
 				(s) => s.status === 'ready' && s.sessionId === 'agy-prev-1'
 			);
 			assert.strictEqual(loaded.history.length, 2);
+
+			await session.handleAction({ type: 'deleteSession', sessionId: 'agy-prev-1' });
+			const afterActiveDelete = await waitForState(
+				() => latestState,
+				(s) => s.status === 'ready' && s.sessionId !== 'agy-prev-1'
+			);
+			assert.ok(afterActiveDelete.sessionId?.startsWith('agy-sess-'));
+			assert.strictEqual(afterActiveDelete.history.length, 0);
+			assert.deepStrictEqual(afterActiveDelete.sessionList, []);
 		} finally {
 			sub.dispose();
 			await session.dispose();
@@ -712,7 +746,6 @@ suite('AntigravitySession & AcpClient', () => {
 
 			const afterCancel = await waitForState(() => latestState, (s) => !s.isRunning);
 			assert.strictEqual(afterCancel.activeCallbacks.length, 0);
-			assert.strictEqual(afterCancel.canRetry, true);
 			const toolEntry = afterCancel.history.find((h) => h.type === 'effect');
 			assert.ok(toolEntry && toolEntry.type === 'effect');
 			assert.strictEqual(toolEntry.state.status, 'cancelled');
@@ -751,7 +784,8 @@ suite('AntigravitySession & AcpClient', () => {
 			assert.strictEqual(ready.history.length, 2);
 			assert.strictEqual(ready.activeModel?.alias, 'gemini-helium');
 			assert.strictEqual(ready.activeModel?.thinking, 'low');
-			assert.strictEqual(ready.activeApprovalPolicy?.name, 'plan');
+			assert.strictEqual(ready.activeAgent?.name, 'plan');
+			assert.strictEqual(ready.activeApprovalPolicy?.name, 'default');
 		} finally {
 			sub.dispose();
 			await session.dispose();

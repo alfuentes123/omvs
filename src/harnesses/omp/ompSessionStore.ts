@@ -116,6 +116,18 @@ export function toPublicOmpSession(session: OmpStoredSession): PublicSession {
 	};
 }
 
+export async function deleteOmpSessionFile(filePath: string): Promise<boolean> {
+	try {
+		await fs.promises.unlink(filePath);
+		return true;
+	} catch (err) {
+		if (typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT') {
+			return false;
+		}
+		throw err;
+	}
+}
+
 function listSessionFiles(root: string): string[] {
 	const files: string[] = [];
 	const entries = fs.readdirSync(root, { withFileTypes: true });

@@ -2,13 +2,9 @@ import * as path from 'node:path';
 import type {
 	HarnessAction,
 	HarnessAuthDetails,
-	HarnessConfigOption,
-	HarnessConfigSelectChoice,
 	HarnessNotice,
-	HarnessPlan,
 	HarnessUiState,
 	HarnessUiStatus,
-	HarnessUsageCost,
 } from '../../protocol';
 import {
 	ACP_ERR_AUTH_REQUIRED,
@@ -29,8 +25,6 @@ import type {
 	AcpInitializeResponse,
 	AcpJsonSchemaProperty,
 	AcpPermissionOption,
-	AcpPlanEntry,
-	AcpPlanObject,
 	AcpPromptResponse,
 	AcpRequestPermissionParams,
 	AcpRequestPermissionResponse,
@@ -57,7 +51,7 @@ import type {
 	HarnessSession,
 } from '../types';
 import type {
-	AgentStatsSnapshot,
+	AgentSummary,
 	ApprovalDecisionType,
 	ApprovalPolicySummary,
 	CommandSummary,
@@ -85,7 +79,25 @@ import {
 const EMIT_COALESCE_MS = 32;
 const ACP_PROTOCOL_VERSION = 1;
 const MAX_SESSION_LIST_PAGES = 50;
-const AUTO_APPROVE_CONFIG_ID = 'opencode:auto_approve';
+
+const OPENCODE_APPROVAL_POLICY_ASK: ApprovalPolicySummary = {
+	name: 'ask',
+	displayName: 'Ask every time',
+	description: 'Prompt before running tools that require permission',
+	safety: 'neutral',
+};
+
+const OPENCODE_APPROVAL_POLICY_AUTO: ApprovalPolicySummary = {
+	name: 'auto',
+	displayName: 'Auto-approve',
+	description: 'Automatically approve tool permission requests',
+	safety: 'yolo',
+};
+
+const OPENCODE_APPROVAL_POLICIES: readonly ApprovalPolicySummary[] = [
+	OPENCODE_APPROVAL_POLICY_ASK,
+	OPENCODE_APPROVAL_POLICY_AUTO,
+];
 
 const OPENCODE_BUILTIN_SLASH_COMMANDS: readonly CommandSummary[] = [
 	{
@@ -151,6 +163,13 @@ interface SessionOpenRequest {
 	readonly mode: 'new' | 'continue' | 'resume';
 	readonly resumeSessionId?: string;
 	readonly includeInitialPrompt: boolean;
+}
+
+interface FlattenedSelectChoice {
+	value: string;
+	name: string;
+	description?: string;
+	group?: string;
 }
 
 export interface OpenCodeSessionOptions extends HarnessCreateSessionOptions {
@@ -269,8 +288,8 @@ function isConfigSelectGroup(
 
 function flattenSelectOptions(
 	options: ReadonlyArray<AcpConfigSelectOption | AcpConfigSelectGroup>
-): HarnessConfigSelectChoice[] {
-	const result: HarnessConfigSelectChoice[] = [];
+): FlattenedSelectChoice[] {
+	const result: FlattenedSelectChoice[] = [];
 	for (const item of options) {
 		if (isConfigSelectGroup(item)) {
 			for (const opt of item.options) {
@@ -290,28 +309,6 @@ function flattenSelectOptions(
 		}
 	}
 	return result;
-}
-
-function mapModeSafety(modeId: string): 'safe' | 'neutral' | 'risky' {
-	const lower = modeId.toLowerCase();
-	if (
-		lower.includes('yolo') ||
-		lower.includes('bypass') ||
-		lower.includes('auto') ||
-		lower.includes('danger')
-	) {
-		return 'risky';
-	}
-	if (
-		lower === 'plan' ||
-		lower === 'ask' ||
-		lower.includes('plan') ||
-		lower.includes('read') ||
-		lower.includes('review')
-	) {
-		return 'safe';
-	}
-	return 'neutral';
 }
 
 const EFFECT_KIND_BY_ACP_KIND: Record<string, string> = {
@@ -600,23 +597,14 @@ export class OpenCodeSession implements HarnessSession {
 	private readonly toolCallsById = new Map<string, PublicEffectEntry>();
 	private readonly toolCallStartTime = new Map<string, number>();
 	private readonly childSessionsById = new Map<string, PublicAgentResultEntry>();
-	private readonly plansById = new Map<string, HarnessPlan>();
 
 	private configOptions: AcpSessionConfigOption[] = [];
 	private sessionModes: AcpSessionModeState | undefined;
 	private sessionModels: AcpSessionModelState | undefined;
 	private commands: CommandSummary[] = [];
 
-	private contextUsed = 0;
-	private contextWindow = 0;
-	private sessionPromptTokens = 0;
-	private sessionCompletionTokens = 0;
-	private usageCost: HarnessUsageCost | undefined;
-
 	private activePromptCount = 0;
 	private isRunning = false;
-	private canRetry = false;
-	private lastPromptText: string | undefined;
 	private lastTurnError: string | undefined;
 	private retrying: PublicRetryState | undefined;
 
@@ -671,24 +659,17 @@ export class OpenCodeSession implements HarnessSession {
 				this.handleInterruptTurn();
 				return;
 			}
-			case 'retryTurn': {
-				await this.handleRetryTurn();
-				return;
-			}
 			case 'setModel': {
 				await this.handleSetModel(action.modelAlias, action.reasoningEffort);
 				return;
 			}
 			case 'setApprovalPolicy': {
-				await this.handleSetMode(action.policyName);
+				this.autoApprove = action.policyName === 'auto';
+				this.flushEmit();
 				return;
 			}
-			case 'setConfigOption': {
-				await this.handleSetConfigOption(action.configId, action.value);
-				return;
-			}
-			case 'cycleMode': {
-				await this.handleCycleMode();
+			case 'setAgent': {
+				await this.handleSetMode(action.agentName);
 				return;
 			}
 			case 'answerApproval': {
@@ -718,24 +699,8 @@ export class OpenCodeSession implements HarnessSession {
 				});
 				return;
 			}
-			case 'forkSession': {
-				await this.handleForkSession(action.sessionId);
-				return;
-			}
 			case 'deleteSession': {
 				await this.handleDeleteSession(action.sessionId);
-				return;
-			}
-			case 'compactSession': {
-				const extra = action.extraInstructions?.trim();
-				await this.handleSendPrompt(extra ? `/compact ${extra}` : '/compact');
-				return;
-			}
-			case 'clearHistory': {
-				await this.switchSession({
-					mode: 'new',
-					includeInitialPrompt: false,
-				});
 				return;
 			}
 			case 'authenticate': {
@@ -1575,25 +1540,6 @@ export class OpenCodeSession implements HarnessSession {
 				this.scheduleEmit();
 				return;
 			}
-			case 'plan': {
-				this.plansById.set('default', {
-					id: 'default',
-					type: 'items',
-					entries: update.entries.map((entry) => this.normalizePlanEntry(entry)),
-				});
-				this.flushEmit();
-				return;
-			}
-			case 'plan_update': {
-				this.upsertPlanObject(update.plan);
-				this.flushEmit();
-				return;
-			}
-			case 'plan_removed': {
-				this.plansById.delete(update.planId);
-				this.flushEmit();
-				return;
-			}
 			case 'available_commands_update': {
 				this.applyAvailableCommands(update.availableCommands);
 				this.flushEmit();
@@ -1659,22 +1605,6 @@ export class OpenCodeSession implements HarnessSession {
 				if (changed) {
 					this.flushEmit();
 				}
-				return;
-			}
-			case 'usage_update': {
-				if (typeof update.used === 'number' && Number.isFinite(update.used)) {
-					this.contextUsed = update.used;
-				}
-				if (typeof update.size === 'number' && Number.isFinite(update.size)) {
-					this.contextWindow = update.size;
-				}
-				if (update.cost && typeof update.cost.amount === 'number') {
-					this.usageCost = {
-						amount: update.cost.amount,
-						currency: update.cost.currency || 'USD',
-					};
-				}
-				this.scheduleEmit();
 				return;
 			}
 			case 'notice': {
@@ -2027,35 +1957,6 @@ export class OpenCodeSession implements HarnessSession {
 		}
 	}
 
-	private normalizePlanEntry(entry: AcpPlanEntry): {
-		content: string;
-		priority?: 'high' | 'medium' | 'low';
-		status: 'pending' | 'in_progress' | 'completed';
-	} {
-		return {
-			content: entry.content,
-			priority: entry.priority,
-			status: entry.status,
-		};
-	}
-
-	private upsertPlanObject(plan: AcpPlanObject): void {
-		if (plan.type === 'items') {
-			this.plansById.set(plan.planId, {
-				id: plan.planId,
-				type: 'items',
-				entries: plan.entries.map((entry) => this.normalizePlanEntry(entry)),
-			});
-		} else if (plan.type === 'markdown') {
-			this.plansById.set(plan.planId, {
-				id: plan.planId,
-				type: 'markdown',
-				content: plan.content,
-				path: plan.path ?? null,
-			});
-		}
-	}
-
 	private upsertCompactionCheckpoint(
 		compactionId: string,
 		status: string,
@@ -2166,8 +2067,7 @@ export class OpenCodeSession implements HarnessSession {
 					this.pushNotice(
 						'info',
 						`OpenCode GUI commands: /new, /fork, /resume [id], /help.` +
-							(advertised ? ` OpenCode commands & skills: ${advertised}.` : '') +
-							` Press Shift+Tab to cycle primary agents.`
+							(advertised ? ` OpenCode commands & skills: ${advertised}.` : '')
 					);
 					return;
 				}
@@ -2203,7 +2103,6 @@ export class OpenCodeSession implements HarnessSession {
 		}
 
 		this.finishActiveStreamingText();
-		this.lastPromptText = text;
 		this.lastLocalUserPrompt = text;
 		this.appendMessageChunk('user', text, undefined);
 		this.flushEmit();
@@ -2253,12 +2152,10 @@ export class OpenCodeSession implements HarnessSession {
 
 		if (appendLocalUserBubble) {
 			this.finishActiveStreamingText();
-			this.lastPromptText = text;
 			this.lastLocalUserPrompt = text;
 			this.appendMessageChunk('user', text, undefined);
 		}
 		this.lastTurnError = undefined;
-		this.canRetry = false;
 		this.retrying = undefined;
 		this.activePromptCount++;
 		this.isRunning = true;
@@ -2278,21 +2175,9 @@ export class OpenCodeSession implements HarnessSession {
 			}
 
 			this.retrying = undefined;
-			if (response?.usage) {
-				if (typeof response.usage.inputTokens === 'number') {
-					this.sessionPromptTokens += response.usage.inputTokens;
-				}
-				if (typeof response.usage.outputTokens === 'number') {
-					this.sessionCompletionTokens += response.usage.outputTokens;
-				}
-			}
-
 			this.finishActiveStreamingText();
-			if (response?.stopReason === 'cancelled') {
-				this.canRetry = true;
-			} else if (response?.stopReason === 'refusal') {
+			if (response?.stopReason === 'refusal') {
 				this.lastTurnError = 'OpenCode refused this request.';
-				this.canRetry = true;
 			} else if (response?.stopReason === 'max_tokens') {
 				this.pushNotice('warning', 'Response stopped because the token limit was reached.');
 			} else if (response?.stopReason === 'max_turn_requests') {
@@ -2311,7 +2196,6 @@ export class OpenCodeSession implements HarnessSession {
 			} else {
 				const msg = formatOpenCodeRpcError(err);
 				this.lastTurnError = msg;
-				this.canRetry = true;
 				this.pushNotice('error', msg);
 			}
 		} finally {
@@ -2342,13 +2226,6 @@ export class OpenCodeSession implements HarnessSession {
 			}
 		}
 		this.flushEmit();
-	}
-
-	private async handleRetryTurn(): Promise<void> {
-		if (!this.lastPromptText || this.isRunning) {
-			return;
-		}
-		await this.handleSendPrompt(this.lastPromptText);
 	}
 
 	private async handleSetModel(
@@ -2382,9 +2259,16 @@ export class OpenCodeSession implements HarnessSession {
 			}
 		}
 
-		if (reasoningEffort !== undefined) {
+		if (reasoningEffort) {
 			const effortOpt = this.findConfigOptionByCategory('thought_level', 'effort');
-			if (effortOpt && effortOpt.type === 'select' && effortOpt.currentValue !== reasoningEffort) {
+			if (
+				effortOpt &&
+				effortOpt.type === 'select' &&
+				effortOpt.currentValue !== reasoningEffort &&
+				flattenSelectOptions(effortOpt.options).some(
+					(opt) => opt.value === reasoningEffort
+				)
+			) {
 				await this.setConfigOptionInternal(client, effortOpt.id, reasoningEffort);
 			}
 		}
@@ -2422,53 +2306,22 @@ export class OpenCodeSession implements HarnessSession {
 		}
 	}
 
-	private async handleCycleMode(): Promise<void> {
-		const { policies, active } = this.deriveModes();
-		if (policies.length < 2) {
-			return;
-		}
-		const currentIndex = active ? policies.findIndex((p) => p.name === active.name) : -1;
-		const nextPolicy = policies[(currentIndex + 1) % policies.length];
-		await this.handleSetMode(nextPolicy.name);
-	}
-
-	private async handleSetConfigOption(
-		configId: string,
-		value: string | boolean
-	): Promise<void> {
-		if (configId === AUTO_APPROVE_CONFIG_ID) {
-			this.autoApprove = Boolean(value);
-			this.flushEmit();
-			return;
-		}
-		const client = this.client;
-		if (!client || !client.isAlive || !this.sessionId) {
-			return;
-		}
-		await this.setConfigOptionInternal(client, configId, value);
-		this.flushEmit();
-	}
-
 	private async setConfigOptionInternal(
 		client: AcpClient,
 		configId: string,
-		value: string | boolean
+		value: string
 	): Promise<void> {
 		if (!this.sessionId) {
 			return;
 		}
 		try {
-			const params: Record<string, unknown> = {
-				sessionId: this.sessionId,
-				configId,
-				value,
-			};
-			if (typeof value === 'boolean') {
-				params.type = 'boolean';
-			}
 			const res = await client.request<AcpSetConfigOptionResponse>(
 				'session/set_config_option',
-				params
+				{
+					sessionId: this.sessionId,
+					configId,
+					value,
+				}
 			);
 			if (res && Array.isArray(res.configOptions)) {
 				this.configOptions = res.configOptions;
@@ -2618,10 +2471,15 @@ export class OpenCodeSession implements HarnessSession {
 		activeModel: ModelConfigView | undefined;
 	} {
 		const effortOpt = this.findConfigOptionByCategory('thought_level', 'effort');
-		const effortChoices =
+		const flattenedEffort =
 			effortOpt && effortOpt.type === 'select'
-				? flattenSelectOptions(effortOpt.options).map((c) => c.value)
+				? flattenSelectOptions(effortOpt.options)
 				: [];
+		const effortChoices = flattenedEffort.map((c) => c.value);
+		const effortLabels: Record<string, string> | undefined =
+			flattenedEffort.length > 0
+				? Object.fromEntries(flattenedEffort.map((c) => [c.value, c.name]))
+				: undefined;
 		const currentEffort =
 			effortOpt && effortOpt.type === 'select' ? effortOpt.currentValue : undefined;
 
@@ -2629,34 +2487,35 @@ export class OpenCodeSession implements HarnessSession {
 		const modelOpt = this.findConfigOptionByCategory('model', 'model');
 		if (modelOpt && modelOpt.type === 'select') {
 			const choices = flattenSelectOptions(modelOpt.options);
-			const models: ModelConfigView[] = choices.map((choice) => ({
-				alias: choice.value,
-				name: choice.value,
-				displayName: choice.name,
-				supportsImages,
-				thinking: choice.value === modelOpt.currentValue ? (currentEffort ?? '') : '',
-				thinkingLevels:
-					choice.value === modelOpt.currentValue && effortChoices.length > 0
-						? effortChoices
-						: [],
-			}));
+			const models: ModelConfigView[] = choices.map((choice) => {
+				const isActive = choice.value === modelOpt.currentValue;
+				return {
+					alias: choice.value,
+					name: choice.value,
+					displayName: choice.name,
+					supportsImages,
+					thinking: isActive ? (currentEffort ?? '') : '',
+					thinkingLevels: isActive && effortChoices.length > 0 ? effortChoices : [],
+					...(isActive && effortLabels ? { thinkingLevelLabels: effortLabels } : {}),
+				};
+			});
 			const activeModel = models.find((m) => m.alias === modelOpt.currentValue);
 			return { models, activeModel };
 		}
 
 		if (this.sessionModels) {
-			const models: ModelConfigView[] = this.sessionModels.availableModels.map((m) => ({
-				alias: m.modelId,
-				name: m.modelId,
-				displayName: m.name || m.modelId,
-				supportsImages,
-				thinking:
-					m.modelId === this.sessionModels?.currentModelId ? (currentEffort ?? '') : '',
-				thinkingLevels:
-					m.modelId === this.sessionModels?.currentModelId && effortChoices.length > 0
-						? effortChoices
-						: [],
-			}));
+			const models: ModelConfigView[] = this.sessionModels.availableModels.map((m) => {
+				const isActive = m.modelId === this.sessionModels?.currentModelId;
+				return {
+					alias: m.modelId,
+					name: m.modelId,
+					displayName: m.name || m.modelId,
+					supportsImages,
+					thinking: isActive ? (currentEffort ?? '') : '',
+					thinkingLevels: isActive && effortChoices.length > 0 ? effortChoices : [],
+					...(isActive && effortLabels ? { thinkingLevelLabels: effortLabels } : {}),
+				};
+			});
 			const activeModel = models.find(
 				(m) => m.alias === this.sessionModels?.currentModelId
 			);
@@ -2666,92 +2525,35 @@ export class OpenCodeSession implements HarnessSession {
 		return { models: [], activeModel: undefined };
 	}
 
-	private deriveModes(): {
-		policies: ApprovalPolicySummary[];
-		active: ApprovalPolicySummary | undefined;
+	private deriveAgents(): {
+		agents: AgentSummary[];
+		active: AgentSummary | undefined;
 	} {
 		const modeOpt = this.findConfigOptionByCategory('mode', 'mode');
 		if (modeOpt && modeOpt.type === 'select') {
 			const choices = flattenSelectOptions(modeOpt.options);
-			const policies: ApprovalPolicySummary[] = choices.map((c) => ({
+			const agents: AgentSummary[] = choices.map((c) => ({
 				name: c.value,
 				displayName: c.name,
 				description: c.description ?? '',
-				safety: mapModeSafety(c.value),
+				agentType: 'agent',
 			}));
-			const active = policies.find((p) => p.name === modeOpt.currentValue);
-			return { policies, active };
+			const active = agents.find((a) => a.name === modeOpt.currentValue);
+			return { agents, active };
 		}
 
 		if (this.sessionModes) {
-			const policies: ApprovalPolicySummary[] = this.sessionModes.availableModes.map(
-				(m) => ({
-					name: m.id,
-					displayName: m.name,
-					description: m.description ?? '',
-					safety: mapModeSafety(m.id),
-				})
-			);
-			const active = policies.find((p) => p.name === this.sessionModes?.currentModeId);
-			return { policies, active };
+			const agents: AgentSummary[] = this.sessionModes.availableModes.map((m) => ({
+				name: m.id,
+				displayName: m.name,
+				description: m.description ?? '',
+				agentType: 'agent',
+			}));
+			const active = agents.find((a) => a.name === this.sessionModes?.currentModeId);
+			return { agents, active };
 		}
 
-		return { policies: [], active: undefined };
-	}
-
-	private deriveExtraConfigOptions(): HarnessConfigOption[] {
-		const handledIds = new Set<string>();
-		const modelOpt = this.findConfigOptionByCategory('model', 'model');
-		if (modelOpt) {
-			handledIds.add(modelOpt.id);
-		}
-		const effortOpt = this.findConfigOptionByCategory('thought_level', 'effort');
-		if (effortOpt) {
-			handledIds.add(effortOpt.id);
-		}
-		const modeOpt = this.findConfigOptionByCategory('mode', 'mode');
-		if (modeOpt) {
-			handledIds.add(modeOpt.id);
-		}
-
-		const extras: HarnessConfigOption[] = [];
-		for (const opt of this.configOptions) {
-			if (handledIds.has(opt.id)) {
-				continue;
-			}
-			if (opt.type === 'select') {
-				extras.push({
-					id: opt.id,
-					name: opt.name,
-					description: opt.description ?? undefined,
-					category: opt.category ?? undefined,
-					type: 'select',
-					currentValue: opt.currentValue,
-					options: flattenSelectOptions(opt.options),
-				});
-			} else if (opt.type === 'boolean') {
-				extras.push({
-					id: opt.id,
-					name: opt.name,
-					description: opt.description ?? undefined,
-					category: opt.category ?? undefined,
-					type: 'boolean',
-					currentValue: opt.currentValue,
-				});
-			}
-		}
-
-		// Expose OpenCode's --auto permission auto-approval as an interactive GUI toggle.
-		extras.push({
-			id: AUTO_APPROVE_CONFIG_ID,
-			name: 'Auto-approve',
-			description: 'Automatically approve permission requests (equivalent to opencode --auto)',
-			category: 'permissions',
-			type: 'boolean',
-			currentValue: this.autoApprove,
-		});
-
-		return extras;
+		return { agents: [], active: undefined };
 	}
 
 	private toPublicSession(info: AcpSessionInfo): PublicSession {
@@ -2767,38 +2569,9 @@ export class OpenCodeSession implements HarnessSession {
 		};
 	}
 
-	private buildStatsSnapshot(): AgentStatsSnapshot | undefined {
-		if (
-			this.contextUsed <= 0 &&
-			this.contextWindow <= 0 &&
-			this.sessionPromptTokens <= 0 &&
-			this.sessionCompletionTokens <= 0
-		) {
-			return undefined;
-		}
-		return {
-			steps: 0,
-			sessionPromptTokens: this.sessionPromptTokens || this.contextUsed,
-			sessionCompletionTokens: this.sessionCompletionTokens,
-			sessionCachedTokens: 0,
-			toolCallsAgreed: 0,
-			toolCallsRejected: 0,
-			toolCallsFailed: 0,
-			toolCallsSucceeded: 0,
-			contextTokens: this.contextUsed,
-			lastTurnPromptTokens: 0,
-			lastTurnCompletionTokens: 0,
-			lastTurnCachedTokens: 0,
-			lastTurnDuration: 0,
-			tokensPerSecond: 0,
-		};
-	}
-
 	private buildUiState(): HarnessUiState {
 		const { models, activeModel } = this.deriveModels();
-		const { policies, active: activePolicy } = this.deriveModes();
-		const extraConfigOptions = this.deriveExtraConfigOptions();
-		const plans = Array.from(this.plansById.values());
+		const { agents, active: activeAgent } = this.deriveAgents();
 
 		const title = this.sessionTitle?.trim() || 'OpenCode';
 
@@ -2807,40 +2580,29 @@ export class OpenCodeSession implements HarnessSession {
 			displayName: 'OpenCode',
 			settingsQuery: 'omvs.opencode.executablePath',
 			composerPlaceholder: 'Ask OpenCode… (type / for commands & skills)',
-			modeLabel: 'Primary agent (Shift+Tab to cycle)',
 			status: this.status,
 			cwd: this.activeCwd,
 			sessionId: this.sessionId,
 			title,
 			history: [...this.history],
 			isRunning: this.isRunning,
-			canRetry: this.canRetry,
 			lastTurnError: this.lastTurnError,
 			retrying: this.retrying,
 			activeCallbacks: [...this.activeCallbacks],
 			models,
 			activeModel,
-			approvalPolicies: policies,
-			activeApprovalPolicy: activePolicy,
-			agents: [],
-			activeAgent: undefined,
+			approvalPolicies: [...OPENCODE_APPROVAL_POLICIES],
+			activeApprovalPolicy: this.autoApprove
+				? OPENCODE_APPROVAL_POLICY_AUTO
+				: OPENCODE_APPROVAL_POLICY_ASK,
+			agents,
+			activeAgent,
 			commands: [...this.commands],
 			builtinCommands: [...OPENCODE_BUILTIN_SLASH_COMMANDS],
-			skills: [],
-			stats: this.buildStatsSnapshot(),
-			contextWindow: this.contextWindow,
-			usageCost: this.usageCost,
-			plans: plans.length > 0 ? plans : undefined,
-			configOptions: extraConfigOptions.length > 0 ? extraConfigOptions : undefined,
 			capabilities: {
-				canForkSession: Boolean(this.agentCapabilities?.sessionCapabilities?.fork),
-				canRenameSession: Boolean(this.agentCapabilities?.sessionCapabilities?.title),
 				canDeleteSession: Boolean(this.agentCapabilities?.sessionCapabilities?.delete),
-				canCompactSession: this.commands.some((c) => c.name.toLowerCase() === 'compact'),
-				canCycleMode: policies.length > 1,
 				supportsSteer: this.steeringSupported,
 			},
-			validationWarnings: [],
 			notices: [...this.notices],
 			authDetails: this.authDetails,
 			sessionList: this.sessionList,
@@ -2860,15 +2622,8 @@ export class OpenCodeSession implements HarnessSession {
 		this.toolCallsById.clear();
 		this.toolCallStartTime.clear();
 		this.childSessionsById.clear();
-		this.plansById.clear();
-		this.contextUsed = 0;
-		this.contextWindow = 0;
-		this.sessionPromptTokens = 0;
-		this.sessionCompletionTokens = 0;
-		this.usageCost = undefined;
 		this.activePromptCount = 0;
 		this.isRunning = false;
-		this.canRetry = false;
 		this.lastTurnError = undefined;
 		this.retrying = undefined;
 	}

@@ -107,6 +107,7 @@ const settingsPanel = new SettingsPanel(settingsOverlayEl, {
 		vscode.postMessage({ type: 'removeLaunchOption', index });
 	},
 	onToggleEnableHarnessGui: (enabled) => {
+		extensionSettings = { ...extensionSettings, enableHarnessGui: enabled };
 		vscode.postMessage({ type: 'setEnableHarnessGui', enabled });
 	},
 	onOpenVsCodeSettings: () => {
@@ -586,9 +587,11 @@ function createTab(launchOptionIndex?: number, harnessId?: HarnessId): void {
 	const fitAddon = new FitAddon();
 	term.loadAddon(fitAddon);
 
+	const useNativeGui = Boolean(harnessInfo && extensionSettings.enableHarnessGui);
+
 	const tabState: TabState = {
 		id: tabId,
-		terminalTitle: harnessInfo ? 'Terminal' : title,
+		terminalTitle: useNativeGui ? 'Terminal' : title,
 		emptyTerminalNumber,
 		tabEl,
 		titleEl,
@@ -599,7 +602,7 @@ function createTab(launchOptionIndex?: number, harnessId?: HarnessId): void {
 		term,
 		fitAddon,
 		termOpened: false,
-		mode: harnessInfo ? 'harness' : 'terminal',
+		mode: useNativeGui ? 'harness' : 'terminal',
 		lastCols: 80,
 		lastRows: 24,
 		exited: false,
@@ -664,7 +667,7 @@ function createTab(launchOptionIndex?: number, harnessId?: HarnessId): void {
 
 	activateTab(tabId, false);
 
-	if (harnessInfo) {
+	if (useNativeGui && harnessInfo) {
 		enterHarnessMode(tabState, harnessInfo.displayName);
 		vscode.postMessage({
 			type: 'createTab',
@@ -686,6 +689,7 @@ function createTab(launchOptionIndex?: number, harnessId?: HarnessId): void {
 		tabId,
 		cols,
 		rows,
+		harnessId: harnessInfo?.id,
 		launchOptionIndex: option ? launchOptionIndex : undefined,
 	});
 

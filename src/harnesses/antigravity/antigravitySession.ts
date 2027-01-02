@@ -2,13 +2,9 @@ import type {
 	HarnessAction,
 	HarnessAuthDetails,
 	HarnessAuthMethod,
-	HarnessConfigOption,
-	HarnessConfigSelectChoice,
 	HarnessNotice,
-	HarnessPlan,
 	HarnessUiState,
 	HarnessUiStatus,
-	HarnessUsageCost,
 } from '../../protocol';
 import type {
 	HarnessCreateSessionOptions,
@@ -17,7 +13,7 @@ import type {
 	HarnessSession,
 } from '../types';
 import type {
-	AgentStatsSnapshot,
+	AgentSummary,
 	ApprovalDecisionType,
 	ApprovalPolicySummary,
 	CommandSummary,
@@ -115,6 +111,13 @@ interface SessionOpenRequest {
 	readonly includeInitialPrompt: boolean;
 }
 
+interface SelectChoice {
+	readonly value: string;
+	readonly name: string;
+	readonly description?: string;
+	readonly group?: string;
+}
+
 function isSelectGroup(
 	item: AcpConfigSelectOption | AcpConfigSelectGroup
 ): item is AcpConfigSelectGroup {
@@ -123,8 +126,8 @@ function isSelectGroup(
 
 function flattenSelectOptions(
 	items: ReadonlyArray<AcpConfigSelectOption | AcpConfigSelectGroup>
-): HarnessConfigSelectChoice[] {
-	const result: HarnessConfigSelectChoice[] = [];
+): SelectChoice[] {
+	const result: SelectChoice[] = [];
 	for (const item of items) {
 		if (isSelectGroup(item)) {
 			for (const opt of item.options) {
@@ -358,21 +361,15 @@ export class AntigravitySession implements HarnessSession {
 
 	private readonly toolCallsById = new Map<string, PublicEffectEntry>();
 	private readonly toolCallStartTime = new Map<string, number>();
-	private readonly plansById = new Map<string, HarnessPlan>();
 
 	private configOptions: AcpSessionConfigOption[] = [];
 	private sessionModes: AcpSessionModeState | undefined;
 	private sessionModels: AcpSessionModelState | undefined;
+	private lastPermissionModeId: string | undefined;
 	private commands: CommandSummary[] = [];
-
-	private contextUsed = 0;
-	private contextWindow = 0;
-	private usageCost: HarnessUsageCost | undefined;
 
 	private activePromptCount = 0;
 	private isRunning = false;
-	private canRetry = false;
-	private lastPromptText: string | undefined;
 	private lastTurnError: string | undefined;
 
 	private activeCallbacks: PublicCallbackEntry[] = [];
@@ -424,24 +421,17 @@ export class AntigravitySession implements HarnessSession {
 				this.handleInterruptTurn();
 				return;
 			}
-			case 'retryTurn': {
-				await this.handleRetryTurn();
-				return;
-			}
 			case 'setModel': {
 				await this.handleSetModel(action.modelAlias, action.reasoningEffort);
 				return;
 			}
 			case 'setApprovalPolicy': {
+				this.lastPermissionModeId = action.policyName;
 				await this.handleSetMode(action.policyName);
 				return;
 			}
-			case 'setConfigOption': {
-				await this.handleSetConfigOption(action.configId, action.value);
-				return;
-			}
-			case 'cycleMode': {
-				await this.handleCycleMode();
+			case 'setAgent': {
+				await this.handleSetAgent(action.agentName);
 				return;
 			}
 			case 'answerApproval': {
@@ -471,24 +461,8 @@ export class AntigravitySession implements HarnessSession {
 				});
 				return;
 			}
-			case 'forkSession': {
-				await this.handleForkSession(action.sessionId);
-				return;
-			}
-			case 'renameSession': {
-				await this.handleRenameSession(action.title, action.sessionId);
-				return;
-			}
-			case 'compactSession': {
-				const extra = action.extraInstructions?.trim();
-				await this.handleSendPrompt(extra ? `/compact ${extra}` : '/compact');
-				return;
-			}
-			case 'clearHistory': {
-				await this.switchSession({
-					mode: 'new',
-					includeInitialPrompt: false,
-				});
+			case 'deleteSession': {
+				await this.handleDeleteSession(action.sessionId);
 				return;
 			}
 			case 'authenticate': {
@@ -508,9 +482,7 @@ export class AntigravitySession implements HarnessSession {
 				});
 				return;
 			}
-			case 'setAgent':
 			case 'answerQuestion':
-			case 'reloadConfig':
 			case 'resolveTrust':
 				return;
 		}
@@ -796,6 +768,7 @@ export class AntigravitySession implements HarnessSession {
 		if (Array.isArray(response.availableCommands)) {
 			this.commands = this.mapAvailableCommands(response.availableCommands);
 		}
+		this.syncLastPermissionMode();
 	}
 
 	private async applyInitialCliOverrides(client: AcpClient): Promise<void> {
@@ -843,6 +816,7 @@ export class AntigravitySession implements HarnessSession {
 							...this.sessionModes,
 							currentModeId: matchedMode.id,
 						};
+						this.syncLastPermissionMode();
 					} catch {
 						// Best-effort startup mode override.
 					}
@@ -1221,61 +1195,6 @@ export class AntigravitySession implements HarnessSession {
 				this.scheduleEmit();
 				return;
 			}
-			case 'plan': {
-				const entries = Array.isArray(update.entries) ? update.entries : [];
-				if (entries.length === 0) {
-					this.plansById.delete('default');
-				} else {
-					this.plansById.set('default', {
-						id: 'default',
-						type: 'items',
-						entries: entries.map((e) => ({
-							content: e.content,
-							priority: e.priority,
-							status: e.status,
-						})),
-					});
-				}
-				this.flushEmit();
-				return;
-			}
-			case 'plan_update': {
-				const plan = update.plan;
-				if (!plan || !plan.planId) {
-					return;
-				}
-				if (plan.type === 'items') {
-					if (plan.entries.length === 0) {
-						this.plansById.delete(plan.planId);
-					} else {
-						this.plansById.set(plan.planId, {
-							id: plan.planId,
-							type: 'items',
-							entries: plan.entries.map((e) => ({
-								content: e.content,
-								priority: e.priority,
-								status: e.status,
-							})),
-						});
-					}
-				} else if (plan.type === 'markdown') {
-					this.plansById.set(plan.planId, {
-						id: plan.planId,
-						type: 'markdown',
-						content: plan.content,
-						path: plan.path ?? null,
-					});
-				}
-				this.flushEmit();
-				return;
-			}
-			case 'plan_removed': {
-				if (update.planId) {
-					this.plansById.delete(update.planId);
-					this.flushEmit();
-				}
-				return;
-			}
 			case 'available_commands_update': {
 				this.commands = this.mapAvailableCommands(update.availableCommands ?? []);
 				this.flushEmit();
@@ -1285,6 +1204,7 @@ export class AntigravitySession implements HarnessSession {
 				this.configOptions = Array.isArray(update.configOptions)
 					? update.configOptions
 					: [];
+				this.syncLastPermissionMode();
 				this.flushEmit();
 				return;
 			}
@@ -1300,6 +1220,7 @@ export class AntigravitySession implements HarnessSession {
 						? { ...opt, currentValue: update.currentModeId }
 						: opt
 				);
+				this.syncLastPermissionMode();
 				this.flushEmit();
 				return;
 			}
@@ -1312,20 +1233,6 @@ export class AntigravitySession implements HarnessSession {
 					this.sessionTitle = undefined;
 					this.flushEmit();
 				}
-				return;
-			}
-			case 'usage_update': {
-				if (typeof update.used === 'number') {
-					this.contextUsed = update.used;
-				}
-				if (typeof update.size === 'number') {
-					this.contextWindow = update.size;
-				}
-				this.usageCost =
-					update.cost && typeof update.cost.amount === 'number'
-						? { amount: update.cost.amount, currency: update.cost.currency }
-						: undefined;
-				this.scheduleEmit();
 				return;
 			}
 			case 'notice': {
@@ -1777,9 +1684,7 @@ export class AntigravitySession implements HarnessSession {
 		};
 		this.history.push(userEntry);
 		this.lastLocalUserPrompt = text;
-		this.lastPromptText = text;
 		this.lastTurnError = undefined;
-		this.canRetry = false;
 		this.activePromptCount += 1;
 		this.isRunning = true;
 		this.flushEmit();
@@ -1798,11 +1703,8 @@ export class AntigravitySession implements HarnessSession {
 			}
 			this.closeStreamingEntries();
 			const stopReason = response?.stopReason;
-			if (stopReason === 'cancelled') {
-				this.canRetry = true;
-			} else if (stopReason === 'refusal') {
+			if (stopReason === 'refusal') {
 				this.lastTurnError = 'The model refused to continue this turn.';
-				this.canRetry = true;
 			} else if (stopReason === 'max_tokens' || stopReason === 'max_turn_requests') {
 				this.pushNotice('warning', `Turn stopped: ${stopReason.replace(/_/g, ' ')}.`);
 			}
@@ -1813,7 +1715,6 @@ export class AntigravitySession implements HarnessSession {
 			this.closeStreamingEntries();
 			const message = err instanceof Error ? err.message : String(err);
 			this.lastTurnError = message;
-			this.canRetry = true;
 			this.pushNotice('error', message);
 		} finally {
 			if (this.client === client && this.sessionId === sessionId) {
@@ -1847,16 +1748,7 @@ export class AntigravitySession implements HarnessSession {
 				entry.updatedAt = Date.now();
 			}
 		}
-		this.canRetry = true;
 		this.flushEmit();
-	}
-
-	private async handleRetryTurn(): Promise<void> {
-		if (!this.lastPromptText || this.isRunning) {
-			this.pushNotice('info', 'No previous prompt available to retry.');
-			return;
-		}
-		await this.handleSendPrompt(this.lastPromptText);
 	}
 
 	private async handleSetModel(modelAlias: string, reasoningEffort?: string): Promise<void> {
@@ -1898,6 +1790,26 @@ export class AntigravitySession implements HarnessSession {
 		}
 	}
 
+	private async handleSetAgent(agentName: string): Promise<void> {
+		const { policies, planMode, isInPlanMode } = this.deriveModes();
+		if (agentName.toLowerCase() === 'plan') {
+			if (planMode) {
+				await this.handleSetMode(planMode.id);
+			}
+			return;
+		}
+		if (isInPlanMode) {
+			const target =
+				(this.lastPermissionModeId &&
+				policies.some((p) => p.name === this.lastPermissionModeId)
+					? this.lastPermissionModeId
+					: undefined) ?? policies[0]?.name;
+			if (target) {
+				await this.handleSetMode(target);
+			}
+		}
+	}
+
 	private async handleSetMode(modeId: string): Promise<void> {
 		if (!this.client || !this.sessionId) {
 			return;
@@ -1917,6 +1829,7 @@ export class AntigravitySession implements HarnessSession {
 					...this.sessionModes,
 					currentModeId: modeId,
 				};
+				this.syncLastPermissionMode();
 			}
 			this.flushEmit();
 		} catch (err) {
@@ -1924,53 +1837,26 @@ export class AntigravitySession implements HarnessSession {
 		}
 	}
 
-	private async handleCycleMode(): Promise<void> {
-		const { policies, activePolicy } = this.deriveModes();
-		if (policies.length < 2) {
-			return;
-		}
-		const currentIdx = activePolicy
-			? policies.findIndex((p) => p.name === activePolicy.name)
-			: 0;
-		const next = policies[(currentIdx + 1) % policies.length];
-		if (next) {
-			await this.handleSetMode(next.name);
-		}
-	}
-
-	private async handleSetConfigOption(
-		configId: string,
-		value: string | boolean
-	): Promise<void> {
-		if (!this.client || !this.sessionId) {
-			return;
-		}
-		await this.sendSetConfigOption(this.client, configId, value);
-	}
-
 	private async sendSetConfigOption(
 		client: AcpClient,
 		configId: string,
-		value: string | boolean
+		value: string
 	): Promise<void> {
 		if (!this.sessionId) {
 			return;
 		}
 		try {
-			const params: Record<string, unknown> = {
-				sessionId: this.sessionId,
-				configId,
-				value,
-			};
-			if (typeof value === 'boolean') {
-				params.type = 'boolean';
-			}
 			const response = await client.request<AcpSetConfigOptionResponse>(
 				'session/set_config_option',
-				params
+				{
+					sessionId: this.sessionId,
+					configId,
+					value,
+				}
 			);
 			if (Array.isArray(response?.configOptions)) {
 				this.configOptions = response.configOptions;
+				this.syncLastPermissionMode();
 			}
 			this.flushEmit();
 		} catch (err) {
@@ -2030,6 +1916,68 @@ export class AntigravitySession implements HarnessSession {
 			this.flushEmit();
 		} catch (err) {
 			this.pushNotice('error', err instanceof Error ? err.message : String(err));
+		}
+	}
+
+	private async handleDeleteSession(targetSessionId: string): Promise<void> {
+		const client = this.client;
+		if (!client || !client.isAlive || !targetSessionId) {
+			return;
+		}
+		if (!this.agentCapabilities?.sessionCapabilities?.delete) {
+			this.pushNotice(
+				'info',
+				'Session deletion is not supported by this Antigravity CLI version.'
+			);
+			return;
+		}
+
+		try {
+			await client.request('session/delete', { sessionId: targetSessionId });
+			if (this.disposed || this.client !== client) {
+				return;
+			}
+
+			if (this.sessionList) {
+				this.sessionList = this.sessionList.filter((s) => s.id !== targetSessionId);
+			}
+
+			if (this.sessionId === targetSessionId) {
+				const replacementRequest: SessionOpenRequest = {
+					mode: 'new',
+					includeInitialPrompt: false,
+				};
+				this.cancelAllPendingInteractions();
+				this.sessionId = undefined;
+				this.resetSessionState();
+				this.status = 'connecting';
+				this.errorMessage = undefined;
+				this.flushEmit();
+				try {
+					await this.openSessionOnClient(client, replacementRequest);
+				} catch (openErr) {
+					if (this.disposed || this.client !== client) {
+						return;
+					}
+					if (this.isAuthRequiredError(openErr)) {
+						this.enterNeedsAuth(
+							replacementRequest,
+							openErr instanceof Error ? openErr.message : 'Authentication required.'
+						);
+						return;
+					}
+					this.status = 'error';
+					this.errorMessage = this.formatStartupError(openErr, client);
+					this.flushEmit();
+				}
+			} else {
+				this.flushEmit();
+			}
+		} catch (err) {
+			this.pushNotice(
+				'error',
+				`Failed to delete session: ${err instanceof Error ? err.message : String(err)}`
+			);
 		}
 	}
 
@@ -2144,39 +2092,51 @@ export class AntigravitySession implements HarnessSession {
 	private deriveModels(): { models: ModelConfigView[]; activeModel?: ModelConfigView } {
 		const modelOpt = this.findConfigOption('model');
 		const thoughtOpt = this.findConfigOption('thought_level');
-		const thinkingLevels =
+		const flatThoughts =
 			thoughtOpt && thoughtOpt.type === 'select'
-				? flattenSelectOptions(thoughtOpt.options).map((o) => o.value)
+				? flattenSelectOptions(thoughtOpt.options)
 				: [];
+		const thinkingLevels = flatThoughts.map((o) => o.value);
+		const thinkingLevelLabels: Record<string, string> | undefined =
+			flatThoughts.length > 0
+				? Object.fromEntries(flatThoughts.map((o) => [o.value, o.name]))
+				: undefined;
 		const currentThinking =
 			thoughtOpt && thoughtOpt.type === 'select' ? thoughtOpt.currentValue : '';
 		const supportsImages = Boolean(this.agentCapabilities?.promptCapabilities?.image);
 
 		if (modelOpt && modelOpt.type === 'select') {
 			const flat = flattenSelectOptions(modelOpt.options);
-			const models: ModelConfigView[] = flat.map((choice) => ({
-				name: choice.value,
-				alias: choice.value,
-				displayName: choice.name,
-				thinking: choice.value === modelOpt.currentValue ? currentThinking : '',
-				thinkingLevels: choice.value === modelOpt.currentValue ? thinkingLevels : [],
-				supportsImages,
-			}));
+			const models: ModelConfigView[] = flat.map((choice) => {
+				const isActive = choice.value === modelOpt.currentValue;
+				return {
+					name: choice.value,
+					alias: choice.value,
+					displayName: choice.name,
+					thinking: isActive ? currentThinking : '',
+					thinkingLevels: isActive ? thinkingLevels : [],
+					thinkingLevelLabels: isActive ? thinkingLevelLabels : undefined,
+					supportsImages,
+				};
+			});
 			const activeModel =
 				models.find((m) => m.alias === modelOpt.currentValue) ?? models[0];
 			return { models, activeModel };
 		}
 
 		if (this.sessionModels && this.sessionModels.availableModels.length > 0) {
-			const models: ModelConfigView[] = this.sessionModels.availableModels.map((m) => ({
-				name: m.modelId,
-				alias: m.modelId,
-				displayName: m.name || m.modelId,
-				thinking: m.modelId === this.sessionModels?.currentModelId ? currentThinking : '',
-				thinkingLevels:
-					m.modelId === this.sessionModels?.currentModelId ? thinkingLevels : [],
-				supportsImages,
-			}));
+			const models: ModelConfigView[] = this.sessionModels.availableModels.map((m) => {
+				const isActive = m.modelId === this.sessionModels?.currentModelId;
+				return {
+					name: m.modelId,
+					alias: m.modelId,
+					displayName: m.name || m.modelId,
+					thinking: isActive ? currentThinking : '',
+					thinkingLevels: isActive ? thinkingLevels : [],
+					thinkingLevelLabels: isActive ? thinkingLevelLabels : undefined,
+					supportsImages,
+				};
+			});
 			const activeModel =
 				models.find((m) => m.alias === this.sessionModels?.currentModelId) ?? models[0];
 			return { models, activeModel };
@@ -2185,74 +2145,112 @@ export class AntigravitySession implements HarnessSession {
 		return { models: [], activeModel: undefined };
 	}
 
-	private deriveModes(): {
-		policies: ApprovalPolicySummary[];
-		activePolicy?: ApprovalPolicySummary;
+	private getRawModes(): {
+		modes: Array<{ id: string; name: string; description: string }>;
+		currentModeId?: string;
 	} {
 		const modeOpt = this.findConfigOption('mode');
 		if (modeOpt && modeOpt.type === 'select') {
 			const flat = flattenSelectOptions(modeOpt.options);
-			const policies: ApprovalPolicySummary[] = flat.map((choice) => ({
-				name: choice.value,
-				displayName: choice.name,
-				description: choice.description ?? '',
-				safety: modeSafety(choice.value),
-			}));
-			const activePolicy =
-				policies.find((p) => p.name === modeOpt.currentValue) ?? policies[0];
-			return { policies, activePolicy };
+			return {
+				modes: flat.map((choice) => ({
+					id: choice.value,
+					name: choice.name,
+					description: choice.description ?? '',
+				})),
+				currentModeId: modeOpt.currentValue,
+			};
 		}
 
 		if (this.sessionModes && this.sessionModes.availableModes.length > 0) {
-			const policies: ApprovalPolicySummary[] = this.sessionModes.availableModes.map((m) => ({
-				name: m.id,
-				displayName: m.name,
-				description: m.description ?? '',
-				safety: modeSafety(m.id),
-			}));
-			const activePolicy =
-				policies.find((p) => p.name === this.sessionModes?.currentModeId) ?? policies[0];
-			return { policies, activePolicy };
+			return {
+				modes: this.sessionModes.availableModes.map((m) => ({
+					id: m.id,
+					name: m.name,
+					description: m.description ?? '',
+				})),
+				currentModeId: this.sessionModes.currentModeId,
+			};
 		}
 
-		return { policies: [], activePolicy: undefined };
+		return { modes: [] };
 	}
 
-	private deriveExtraConfigOptions(): HarnessConfigOption[] {
-		const modelOpt = this.findConfigOption('model');
-		const thoughtOpt = this.findConfigOption('thought_level');
-		const modeOpt = this.findConfigOption('mode');
-		const coreIds = new Set(
-			[modelOpt?.id, thoughtOpt?.id, modeOpt?.id].filter((id): id is string => Boolean(id))
-		);
-
-		const extra: HarnessConfigOption[] = [];
-		for (const opt of this.configOptions) {
-			if (coreIds.has(opt.id)) {
-				continue;
-			}
-			if (opt.type === 'boolean') {
-				extra.push({
-					id: opt.id,
-					name: opt.name,
-					description: opt.description ?? undefined,
-					category: opt.category ?? undefined,
-					type: 'boolean',
-					currentValue: opt.currentValue,
-				});
-			} else if (opt.type === 'select') {
-				extra.push({
-					id: opt.id,
-					name: opt.name,
-					description: opt.description ?? undefined,
-					category: opt.category ?? undefined,
-					type: 'select',
-					currentValue: opt.currentValue,
-					options: flattenSelectOptions(opt.options),
-				});
-			}
+	private syncLastPermissionMode(): void {
+		const { modes, currentModeId } = this.getRawModes();
+		if (!currentModeId || currentModeId.toLowerCase() === 'plan') {
+			return;
 		}
-		return extra;
+		if (modes.some((m) => m.id === currentModeId)) {
+			this.lastPermissionModeId = currentModeId;
+		}
+	}
+
+	private deriveModes(): {
+		policies: ApprovalPolicySummary[];
+		activePolicy?: ApprovalPolicySummary;
+		agents: AgentSummary[];
+		activeAgent?: AgentSummary;
+		planMode?: { id: string; name: string; description: string };
+		isInPlanMode: boolean;
+	} {
+		const { modes, currentModeId } = this.getRawModes();
+		if (modes.length === 0) {
+			return {
+				policies: [],
+				activePolicy: undefined,
+				agents: [],
+				activeAgent: undefined,
+				planMode: undefined,
+				isInPlanMode: false,
+			};
+		}
+
+		const planMode = modes.find((m) => m.id.toLowerCase() === 'plan');
+		const nonPlanModes = modes.filter((m) => m.id.toLowerCase() !== 'plan');
+		const isInPlanMode =
+			Boolean(planMode) && currentModeId?.toLowerCase() === 'plan';
+
+		const policies: ApprovalPolicySummary[] = nonPlanModes.map((m) => ({
+			name: m.id,
+			displayName: m.name,
+			description: m.description,
+			safety: modeSafety(m.id),
+		}));
+
+		const activePolicy = isInPlanMode
+			? (this.lastPermissionModeId
+					? policies.find((p) => p.name === this.lastPermissionModeId)
+					: undefined) ?? policies[0]
+			: policies.find((p) => p.name === currentModeId) ?? policies[0];
+
+		let agents: AgentSummary[] = [];
+		let activeAgent: AgentSummary | undefined;
+		if (planMode) {
+			const defaultAgent: AgentSummary = {
+				name: 'default',
+				displayName: 'Default',
+				description: 'Standard coding agent',
+				agentType: 'agent',
+			};
+			const planAgent: AgentSummary = {
+				name: planMode.id,
+				displayName: planMode.name || 'Plan',
+				description: planMode.description || 'Planning mode',
+				agentType: 'agent',
+			};
+			agents = [defaultAgent, planAgent];
+			activeAgent = isInPlanMode ? planAgent : defaultAgent;
+		}
+
+		return {
+			policies,
+			activePolicy,
+			agents,
+			activeAgent,
+			planMode,
+			isInPlanMode,
+		};
 	}
 
 	private mapAvailableCommands(cmds: readonly AcpAvailableCommand[]): CommandSummary[] {
@@ -2275,75 +2273,36 @@ export class AntigravitySession implements HarnessSession {
 		};
 	}
 
-	private buildStatsSnapshot(): AgentStatsSnapshot | undefined {
-		if (this.contextWindow <= 0 && this.contextUsed <= 0) {
-			return undefined;
-		}
-		return {
-			steps: 0,
-			sessionPromptTokens: this.contextUsed,
-			sessionCompletionTokens: 0,
-			sessionCachedTokens: 0,
-			toolCallsAgreed: 0,
-			toolCallsRejected: 0,
-			toolCallsFailed: 0,
-			toolCallsSucceeded: 0,
-			contextTokens: this.contextUsed,
-			lastTurnPromptTokens: 0,
-			lastTurnCompletionTokens: 0,
-			lastTurnCachedTokens: 0,
-			lastTurnDuration: 0,
-			tokensPerSecond: 0,
-		};
-	}
-
 	private buildUiState(): HarnessUiState {
 		const { models, activeModel } = this.deriveModels();
-		const { policies, activePolicy } = this.deriveModes();
-		const extraConfigOptions = this.deriveExtraConfigOptions();
-		const plans = [...this.plansById.values()];
+		const { policies, activePolicy, agents, activeAgent } = this.deriveModes();
 		const title = this.sessionTitle || 'Antigravity CLI';
-
-		const canFork = Boolean(this.agentCapabilities?.sessionCapabilities?.fork);
-		const canRename = Boolean(this.agentCapabilities?.sessionCapabilities?.title);
 
 		return {
 			harnessId: this.id,
 			displayName: 'Antigravity CLI',
 			settingsQuery: 'omvs.antigravity.executablePath',
-			composerPlaceholder:
-				policies.length > 1
-					? 'Ask Antigravity CLI… (/ for commands, Shift+Tab to cycle mode)'
-					: 'Ask Antigravity CLI… (type / for commands)',
+			composerPlaceholder: 'Ask Antigravity CLI… (type / for commands)',
 			status: this.status,
 			cwd: this.parsedArgs.cwd,
 			sessionId: this.sessionId,
 			title,
 			history: [...this.history],
 			isRunning: this.isRunning,
-			canRetry: this.canRetry,
 			lastTurnError: this.lastTurnError,
 			activeCallbacks: [...this.activeCallbacks],
 			models,
 			activeModel,
 			approvalPolicies: policies,
 			activeApprovalPolicy: activePolicy,
-			agents: [],
+			agents,
+			activeAgent,
 			commands: this.commands,
 			builtinCommands: [...BUILTIN_ANTIGRAVITY_COMMANDS],
-			skills: [],
-			stats: this.buildStatsSnapshot(),
-			contextWindow: this.contextWindow,
-			usageCost: this.usageCost,
-			plans: plans.length > 0 ? plans : undefined,
-			configOptions: extraConfigOptions.length > 0 ? extraConfigOptions : undefined,
 			capabilities: {
-				canForkSession: canFork,
-				canRenameSession: canRename,
-				canCycleMode: policies.length > 1,
+				canDeleteSession: Boolean(this.agentCapabilities?.sessionCapabilities?.delete),
 				supportsSteer: true,
 			},
-			validationWarnings: [],
 			notices: [...this.notices],
 			authDetails: this.authDetails,
 			sessionList: this.sessionList,
@@ -2397,10 +2356,8 @@ export class AntigravitySession implements HarnessSession {
 		this.configOptions = [];
 		this.sessionModes = undefined;
 		this.sessionModels = undefined;
+		this.lastPermissionModeId = undefined;
 		this.commands = [];
-		this.contextUsed = 0;
-		this.contextWindow = 0;
-		this.usageCost = undefined;
 		this.resetSessionContentOnly();
 	}
 
@@ -2408,7 +2365,6 @@ export class AntigravitySession implements HarnessSession {
 		this.history = [];
 		this.toolCallsById.clear();
 		this.toolCallStartTime.clear();
-		this.plansById.clear();
 		this.activeUserMessageId = undefined;
 		this.activeAssistantMessageId = undefined;
 		this.activeThoughtMessageId = undefined;
@@ -2416,7 +2372,6 @@ export class AntigravitySession implements HarnessSession {
 		this.activeCallbacks = [];
 		this.activePromptCount = 0;
 		this.isRunning = false;
-		this.canRetry = false;
 		this.lastTurnError = undefined;
 	}
 

@@ -351,6 +351,34 @@ rl.on('line', (line) => {
 				});
 				return;
 			}
+			if (text === 'run-auto-approve-turn') {
+				isStreaming = true;
+				respond(id, 'prompt');
+				send({ type: 'agent_start' });
+				send({ type: 'turn_start' });
+				send({ type: 'tool_execution_start', toolCallId: 'tc-auto-bash', toolName: 'bash', args: { command: 'echo auto' } });
+				send({
+					type: 'extension_ui_request',
+					id: 'ui-auto-approve-1',
+					method: 'select',
+					title: 'Allow tool: bash\nCommand: echo auto',
+					options: ['Approve', 'Approve bash for this session', 'Deny'],
+					approval: true,
+					toolCallId: 'tc-auto-bash',
+				});
+				pendingUiResolvers.set('ui-auto-approve-1', (approvalResp) => {
+					send({
+						type: 'tool_execution_end',
+						toolCallId: 'tc-auto-bash',
+						toolName: 'bash',
+						result: { content: [{ type: 'text', text: 'auto-approved:' + approvalResp.value }] },
+						isError: false,
+					});
+					isStreaming = false;
+					send({ type: 'agent_end', messages: [] });
+				});
+				return;
+			}
 			if (text === 'run-long-turn') {
 				isStreaming = true;
 				respond(id, 'prompt');
@@ -456,7 +484,7 @@ suite('ompSession', () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	test('drives full OMP RPC-UI lifecycle: models, thinking, plan mode, config options, todos, approvals, ask form, bash, and sessions', async function () {
+	test('drives full OMP RPC-UI lifecycle: models, thinking, agents, approval policies, approvals, ask form, bash, and sessions', async function () {
 		this.timeout(15_000);
 
 		const storedSessions: OmpStoredSession[] = [
@@ -471,6 +499,8 @@ suite('ompSession', () => {
 		];
 
 		let latestState!: HarnessUiState;
+		let trackAutoApproveCallbacks = false;
+		let sawAutoApproveCallback = false;
 		const session = new OmpSession({
 			tabId: 'tab-omp-1',
 			cwd: tempDir,
@@ -489,6 +519,12 @@ suite('ompSession', () => {
 
 		const sub = session.onStateChange((state) => {
 			latestState = state;
+			if (
+				trackAutoApproveCallbacks &&
+				state.activeCallbacks.some((cb) => cb.detail.kind === 'approval')
+			) {
+				sawAutoApproveCallback = true;
+			}
 		});
 
 		try {
@@ -508,15 +544,19 @@ suite('ompSession', () => {
 				'high',
 				'xhigh',
 			]);
-			assert.strictEqual(ready.activeApprovalPolicy?.name, 'default');
-			assert.strictEqual(ready.capabilities?.canForkSession, false);
-			assert.strictEqual(ready.capabilities?.canRenameSession, true);
-			assert.strictEqual(ready.capabilities?.canCycleMode, true);
+			assert.deepStrictEqual(
+				ready.agents.map((a) => a.name),
+				['default', 'plan']
+			);
+			assert.ok(ready.agents.every((a) => a.agentType === 'agent'));
+			assert.strictEqual(ready.activeAgent?.name, 'default');
+			assert.deepStrictEqual(
+				ready.approvalPolicies.map((p) => p.name),
+				['ask', 'auto']
+			);
+			assert.strictEqual(ready.activeApprovalPolicy?.name, 'ask');
+			assert.strictEqual(ready.capabilities?.canDeleteSession, true);
 			assert.strictEqual(ready.capabilities?.supportsSteer, true);
-			assert.ok(ready.configOptions?.some((o) => o.id === 'auto_compaction'));
-			assert.ok(ready.configOptions?.some((o) => o.id === 'advisor'));
-			assert.ok(ready.configOptions?.some((o) => o.id === 'fast_mode'));
-			assert.ok(ready.configOptions?.some((o) => o.id === 'model_preset'));
 
 			// Switch model & thinking level
 			await session.handleAction({
@@ -527,36 +567,17 @@ suite('ompSession', () => {
 			assert.strictEqual(latestState.activeModel?.alias, 'mistral/mistral-5-0-flash');
 			assert.strictEqual(latestState.activeModel?.thinking, 'medium');
 
-			// Cycle into Plan mode & toggle OMP native options
-			await session.handleAction({ type: 'cycleMode' });
-			assert.strictEqual(latestState.activeApprovalPolicy?.name, 'plan');
-			assert.ok(latestState.statusBadges?.some((b) => b.id === 'plan'));
+			// Switch agent into Plan mode
+			await session.handleAction({ type: 'setAgent', agentName: 'plan' });
+			assert.strictEqual(latestState.activeAgent?.name, 'plan');
 
-			await session.handleAction({ type: 'setConfigOption', configId: 'advisor', value: true });
-			assert.strictEqual(
-				latestState.configOptions?.find((o) => o.id === 'advisor')?.currentValue,
-				true
-			);
-
-			await session.handleAction({ type: 'setConfigOption', configId: 'fast_mode', value: true });
-			assert.ok(latestState.statusBadges?.some((b) => b.id === 'fast'));
-
-			await session.handleAction({
-				type: 'setConfigOption',
-				configId: 'model_preset',
-				value: 'deep',
-			});
-			assert.ok(latestState.statusBadges?.some((b) => b.id === 'preset' && b.label.includes('deep')));
-
-			// Run interactive turn: thinking + todo + bash approval + ask form + streamed answer
+			// Run interactive turn: thinking + bash approval (ask mode) + ask form + streamed answer
 			await session.handleAction({ type: 'sendPrompt', text: 'run-interactive-turn' });
 
 			const awaitingApproval = await waitForState(
 				session,
 				(s) => s.activeCallbacks.length === 1 && s.activeCallbacks[0].detail.kind === 'approval'
 			);
-			assert.strictEqual(awaitingApproval.plans?.length, 1);
-			assert.strictEqual(awaitingApproval.plans?.[0].type, 'items');
 
 			await session.handleAction({
 				type: 'answerApproval',
@@ -601,6 +622,28 @@ suite('ompSession', () => {
 				)
 			);
 
+			// Switch to Auto-approve policy and verify approval requests auto-resolve without a callback card
+			await session.handleAction({ type: 'setApprovalPolicy', policyName: 'auto' });
+			assert.strictEqual(latestState.activeApprovalPolicy?.name, 'auto');
+
+			trackAutoApproveCallbacks = true;
+			await session.handleAction({ type: 'sendPrompt', text: 'run-auto-approve-turn' });
+			const autoApproved = await waitForState(
+				session,
+				(s) =>
+					!s.isRunning &&
+					s.history.some(
+						(e) =>
+							e.type === 'effect' &&
+							e.detail.toolName === 'bash' &&
+							e.state.status === 'completed' &&
+							e.state.outputText?.includes('auto-approved:Approve')
+					)
+			);
+			trackAutoApproveCallbacks = false;
+			assert.strictEqual(sawAutoApproveCallback, false);
+			assert.strictEqual(autoApproved.activeCallbacks.length, 0);
+
 			// Direct bash shortcut `!echo hi`
 			await session.handleAction({ type: 'sendPrompt', text: '!echo hi' });
 			assert.ok(
@@ -613,16 +656,11 @@ suite('ompSession', () => {
 				)
 			);
 
-			// Session rename, disabled fork, compact, resume-without-listing, and new
-			await session.handleAction({ type: 'renameSession', title: 'My OMP Session' });
+			// Local slash commands `/rename`, `/compact`, `/resume`, and `newSession`
+			await session.handleAction({ type: 'sendPrompt', text: '/rename My OMP Session' });
 			assert.strictEqual(latestState.title, 'My OMP Session');
 
-			await session.handleAction({ type: 'forkSession' });
-			assert.ok(
-				latestState.notices.some((n) => n.message.includes('forking is not supported'))
-			);
-
-			await session.handleAction({ type: 'compactSession' });
+			await session.handleAction({ type: 'sendPrompt', text: '/compact' });
 			assert.ok(
 				latestState.history.some(
 					(e) => e.type === 'checkpoint' && e.message?.includes('Compacted summary text')
@@ -678,13 +716,17 @@ suite('ompSession', () => {
 			await session.start();
 			const withGoal = await waitForState(
 				session,
-				(s) => s.status === 'ready' && Boolean(s.statusBadges?.some((b) => b.id === 'goal'))
+				(s) =>
+					s.status === 'ready' &&
+					s.history.some(
+						(e) =>
+							e.type === 'message' &&
+							e.role === 'assistant' &&
+							e.content[0]?.type === 'text' &&
+							e.content[0].text.includes('Goal started.')
+					)
 			);
-			assert.ok(
-				withGoal.statusBadges?.some(
-					(b) => b.id === 'goal' && b.label.includes('Refactor parser')
-				)
-			);
+			assert.ok(withGoal);
 
 			await session.handleAction({ type: 'sendPrompt', text: 'run-long-turn' });
 			await waitForState(session, (s) => s.isRunning);
@@ -710,7 +752,6 @@ suite('ompSession', () => {
 	test('enters picking_session when launched with bare --resume', async function () {
 		this.timeout(10_000);
 
-		let latestState!: HarnessUiState;
 		const session = new OmpSession({
 			tabId: 'tab-omp-3',
 			cwd: tempDir,
@@ -736,10 +777,6 @@ suite('ompSession', () => {
 				}),
 		});
 
-		const sub = session.onStateChange((state) => {
-			latestState = state;
-		});
-
 		try {
 			await session.start();
 			const picking = await waitForState(
@@ -748,6 +785,91 @@ suite('ompSession', () => {
 			);
 			assert.strictEqual(picking.sessionList?.length, 1);
 			assert.strictEqual(picking.sessionList?.[0].title, 'Saved Work');
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	test('deletes inactive and active sessions, starting a new session before deleting the active one', async function () {
+		this.timeout(10_000);
+
+		const activePath = path.join(tempDir, 'active.jsonl');
+		const inactivePath = path.join(tempDir, 'inactive.jsonl');
+		let storedSessions: OmpStoredSession[] = [
+			{
+				id: 'omp-sess-1',
+				filePath: activePath,
+				title: 'Active Session',
+				cwd: tempDir,
+				createdAt: 1700000000000,
+				updatedAt: 1700000002000,
+			},
+			{
+				id: 'omp-sess-inactive',
+				filePath: inactivePath,
+				title: 'Inactive Session',
+				cwd: tempDir,
+				createdAt: 1700000000000,
+				updatedAt: 1700000001000,
+			},
+		];
+
+		let latestState!: HarnessUiState;
+		const deleteCalls: Array<{ filePath: string; sessionIdAtDelete: string | undefined }> = [];
+
+		const session = new OmpSession({
+			tabId: 'tab-omp-delete',
+			cwd: tempDir,
+			args: [],
+			hasUnderlyingTerminal: true,
+			extensionVersion: '0.0.1',
+			sessionLister: () => [...storedSessions],
+			sessionDeleter: async (filePath) => {
+				deleteCalls.push({ filePath, sessionIdAtDelete: latestState.sessionId });
+				storedSessions = storedSessions.filter((s) => s.filePath !== filePath);
+				return true;
+			},
+			clientFactory: (opts) =>
+				new OmpRpcClient({
+					...opts,
+					spawnCommand: process.execPath,
+					spawnArgs: [mockScriptPath],
+					env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+				}),
+		});
+
+		const sub = session.onStateChange((state) => {
+			latestState = state;
+		});
+
+		try {
+			await session.start();
+			await waitForState(session, (s) => s.status === 'ready');
+
+			await session.handleAction({ type: 'listSessions' });
+			assert.deepStrictEqual(
+				latestState.sessionList?.map((s) => s.id),
+				['omp-sess-1', 'omp-sess-inactive']
+			);
+
+			// Delete an inactive session: should unlink directly without starting a new session
+			await session.handleAction({ type: 'deleteSession', sessionId: 'omp-sess-inactive' });
+			assert.strictEqual(deleteCalls.length, 1);
+			assert.strictEqual(deleteCalls[0].filePath, inactivePath);
+			assert.strictEqual(deleteCalls[0].sessionIdAtDelete, 'omp-sess-1');
+			assert.strictEqual(latestState.sessionId, 'omp-sess-1');
+			assert.deepStrictEqual(
+				latestState.sessionList?.map((s) => s.id),
+				['omp-sess-1']
+			);
+
+			// Delete the active session: must start new_session FIRST before invoking sessionDeleter
+			await session.handleAction({ type: 'deleteSession', sessionId: 'omp-sess-1' });
+			assert.strictEqual(deleteCalls.length, 2);
+			assert.strictEqual(deleteCalls[1].filePath, activePath);
+			assert.strictEqual(deleteCalls[1].sessionIdAtDelete, 'omp-sess-new');
+			assert.strictEqual(latestState.sessionId, 'omp-sess-new');
+			assert.deepStrictEqual(latestState.sessionList, []);
 		} finally {
 			sub.dispose();
 			await session.dispose();

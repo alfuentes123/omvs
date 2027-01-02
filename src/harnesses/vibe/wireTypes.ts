@@ -45,6 +45,7 @@ export interface ModelConfigView {
 	maxContextLength?: number | null;
 	autoCompactThreshold?: number | null;
 	thinkingLevels: string[];
+	thinkingLevelLabels?: Record<string, string>;
 	imageDelivery?: 'native' | 'resource_link' | null;
 	source?: 'admin' | 'catalog' | 'project' | 'local' | null;
 	requires?: ModelRequirementView | null;

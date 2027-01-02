@@ -2,11 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type {
 	HarnessAction,
-	HarnessConfigOption,
 	HarnessNotice,
-	HarnessPlan,
-	HarnessPlanEntry,
-	HarnessStatusBadge,
 	HarnessUiState,
 	HarnessUiStatus,
 } from '../../protocol';
@@ -17,7 +13,7 @@ import type {
 	HarnessSession,
 } from '../types';
 import type {
-	AgentStatsSnapshot,
+	AgentSummary,
 	ApprovalDecisionType,
 	ApprovalPolicySummary,
 	CommandSummary,
@@ -53,6 +49,7 @@ import {
 	type OmpRpcClientOptions,
 } from './ompRpcClient';
 import {
+	deleteOmpSessionFile,
 	listOmpSessions,
 	toPublicOmpSession,
 	type ListOmpSessionsOptions,
@@ -67,15 +64,14 @@ import type {
 	OmpMessage,
 	OmpModelInfo,
 	OmpRpcEvent,
-	OmpSessionStatsData,
 	OmpStateData,
-	OmpTodoPhase,
 	OmpToolResultPayload,
 } from './ompWireTypes';
 
 export interface OmpSessionOptions extends HarnessCreateSessionOptions {
 	readonly clientFactory?: (options: OmpRpcClientOptions) => OmpRpcClient;
 	readonly sessionLister?: (options: ListOmpSessionsOptions) => OmpStoredSession[];
+	readonly sessionDeleter?: (filePath: string) => Promise<boolean>;
 	readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -339,16 +335,6 @@ function splitModelKey(alias: string): { provider: string; modelId: string } {
 	};
 }
 
-function normalizeTodoStatus(status: string): HarnessPlanEntry['status'] {
-	if (status === 'completed' || status === 'done' || status === 'abandoned') {
-		return 'completed';
-	}
-	if (status === 'in_progress') {
-		return 'in_progress';
-	}
-	return 'pending';
-}
-
 function clipText(text: string, maxLen: number): string {
 	const trimmed = text.trim().replace(/\s+/g, ' ');
 	if (trimmed.length <= maxLen) {
@@ -369,7 +355,6 @@ export class OmpSession implements HarnessSession {
 	private status: HarnessUiStatus = 'connecting';
 	private ompState: OmpStateData = {};
 	private availableModels: OmpModelInfo[] = [];
-	private statsData: OmpSessionStatsData | undefined;
 	private commands: CommandSummary[] = [];
 	private sessionTitle = '';
 	private history: PublicHistoryEntry[] = [];
@@ -386,8 +371,7 @@ export class OmpSession implements HarnessSession {
 	private pendingOptimisticUserText: string | undefined;
 
 	private isRunning = false;
-	private canRetry = false;
-	private lastUserPrompt: string | undefined;
+	private autoApprove = false;
 	private lastTurnError: string | undefined;
 	private retrying: PublicRetryState | undefined;
 	private notices: HarnessNotice[] = [];
@@ -400,6 +384,9 @@ export class OmpSession implements HarnessSession {
 
 	constructor(private readonly options: OmpSessionOptions) {
 		this.parsedArgs = parseOmpArgs(options.args, options.cwd);
+		this.autoApprove =
+			this.parsedArgs.forwardedFlags.includes('--auto-approve') ||
+			this.parsedArgs.forwardedFlags.includes('--yolo');
 	}
 
 	public onStateChange(listener: (state: HarnessUiState) => void): HarnessDisposable {
@@ -432,22 +419,15 @@ export class OmpSession implements HarnessSession {
 				case 'interruptTurn':
 					await this.interruptTurn();
 					return;
-				case 'retryTurn':
-					await this.retryTurn();
-					return;
 				case 'setModel':
 					await this.setModel(action.modelAlias, action.reasoningEffort);
 					return;
 				case 'setApprovalPolicy':
-					await this.setExecutionMode(action.policyName);
+					this.autoApprove = action.policyName === 'auto';
+					this.emitState();
 					return;
 				case 'setAgent':
-					return;
-				case 'setConfigOption':
-					await this.setConfigOption(action.configId, action.value);
-					return;
-				case 'cycleMode':
-					await this.cycleMode();
+					await this.setExecutionMode(action.agentName);
 					return;
 				case 'answerApproval':
 					await this.answerApproval(action.callbackId, action.decisionType, action.optionId);
@@ -467,20 +447,8 @@ export class OmpSession implements HarnessSession {
 				case 'newSession':
 					await this.startNewSession();
 					return;
-				case 'forkSession':
-					this.pushNotice('info', 'Session forking is not supported in OMP GUI.');
-					return;
-				case 'renameSession':
-					await this.renameSession(action.title);
-					return;
-				case 'compactSession':
-					await this.compactSession(action.extraInstructions);
-					return;
-				case 'clearHistory':
-					await this.startNewSession();
-					return;
-				case 'reloadConfig':
-					await this.sendSlashCommand('/reload');
+				case 'deleteSession':
+					await this.deleteSession(action.sessionId);
 					return;
 				case 'resolveTrust':
 				case 'authenticate':
@@ -603,10 +571,9 @@ export class OmpSession implements HarnessSession {
 			return;
 		}
 
-		const [stateRes, modelsRes, statsRes, messagesRes] = await Promise.allSettled([
+		const [stateRes, modelsRes, messagesRes] = await Promise.allSettled([
 			client.sendCommand<OmpStateData>({ type: 'get_state' }),
 			client.sendCommand<{ models?: OmpModelInfo[] }>({ type: 'get_available_models' }),
-			client.sendCommand<OmpSessionStatsData>({ type: 'get_session_stats' }),
 			client.sendCommand<{ messages?: OmpMessage[] }>({ type: 'get_messages' }),
 		]);
 
@@ -618,10 +585,6 @@ export class OmpSession implements HarnessSession {
 
 		if (modelsRes.status === 'fulfilled' && Array.isArray(modelsRes.value?.models)) {
 			this.availableModels = modelsRes.value.models;
-		}
-
-		if (statsRes.status === 'fulfilled' && statsRes.value) {
-			this.statsData = statsRes.value;
 		}
 
 		if (messagesRes.status === 'fulfilled' && Array.isArray(messagesRes.value?.messages)) {
@@ -645,18 +608,14 @@ export class OmpSession implements HarnessSession {
 				if (!activeClient || !activeClient.isAlive || this.disposed) {
 					break;
 				}
-				const [stateRes, statsRes] = await Promise.allSettled([
+				const [stateRes] = await Promise.allSettled([
 					activeClient.sendCommand<OmpStateData>({ type: 'get_state' }),
-					activeClient.sendCommand<OmpSessionStatsData>({ type: 'get_session_stats' }),
 				]);
 				if (this.disposed || this.client !== activeClient) {
 					break;
 				}
 				if (stateRes.status === 'fulfilled' && stateRes.value) {
 					this.applyOmpState(stateRes.value);
-				}
-				if (statsRes.status === 'fulfilled' && statsRes.value) {
-					this.statsData = statsRes.value;
 				}
 				this.emitState();
 			} while (this.refreshQueued);
@@ -855,13 +814,8 @@ export class OmpSession implements HarnessSession {
 				this.retrying = undefined;
 				if (raw.success === false && typeof raw.finalError === 'string') {
 					this.lastTurnError = raw.finalError;
-					this.canRetry = true;
 				}
 				this.emitState();
-				return;
-			}
-			case 'todo_reminder': {
-				void this.refreshRuntimeState();
 				return;
 			}
 			case 'session_settled': {
@@ -994,7 +948,6 @@ export class OmpSession implements HarnessSession {
 						? evt.error
 						: evt.error?.errorMessage || evt.reason || 'Assistant turn failed.';
 				this.lastTurnError = errText;
-				this.canRetry = true;
 				this.closeStreamingEntries();
 				this.emitState();
 				return;
@@ -1044,7 +997,6 @@ export class OmpSession implements HarnessSession {
 			}
 			if (msg.stopReason === 'error' || msg.errorMessage) {
 				this.lastTurnError = msg.errorMessage || 'Turn ended with an error.';
-				this.canRetry = true;
 			}
 			this.closeStreamingEntries();
 			this.emitState();
@@ -1181,17 +1133,6 @@ export class OmpSession implements HarnessSession {
 			entry.detail.diffs = diffs;
 		}
 
-		// Sync live todo phases whenever OMP's todo tool finishes.
-		if (toolName.toLowerCase() === 'todo' && result?.details) {
-			const phases = result.details.phases;
-			if (Array.isArray(phases)) {
-				this.ompState = {
-					...this.ompState,
-					todoPhases: phases as OmpTodoPhase[],
-				};
-			}
-		}
-
 		entry.generationStatus = 'completed';
 		entry.detail.display.statusText = isError ? 'failed' : 'completed';
 		entry.state = isError
@@ -1244,6 +1185,17 @@ export class OmpSession implements HarnessSession {
 			case 'select': {
 				const options = Array.isArray(req.options) ? req.options.filter((o) => typeof o === 'string') : [];
 				if (req.approval) {
+					if (this.autoApprove) {
+						const chosen = this.resolveApprovalOption(options, 'approve');
+						if (chosen !== undefined) {
+							void this.client?.sendExtensionUiResponse({
+								type: 'extension_ui_response',
+								id: req.id,
+								value: chosen,
+							});
+							return;
+						}
+					}
 					this.openApprovalSelectCallback(req, options);
 				} else {
 					this.openSelectCallback(req, options);
@@ -1251,6 +1203,14 @@ export class OmpSession implements HarnessSession {
 				return;
 			}
 			case 'confirm': {
+				if (this.autoApprove && req.approval) {
+					void this.client?.sendExtensionUiResponse({
+						type: 'extension_ui_response',
+						id: req.id,
+						confirmed: true,
+					});
+					return;
+				}
 				this.openConfirmCallback(req);
 				return;
 			}
@@ -1566,7 +1526,11 @@ export class OmpSession implements HarnessSession {
 				options.find((opt) => classifyApprovalOptionKind(opt) === 'allow_once')
 			);
 		}
-		return options.find((opt) => classifyApprovalOptionKind(opt) === 'allow_once') ?? options[0];
+		return (
+			options.find((opt) => classifyApprovalOptionKind(opt) === 'allow_once') ??
+			options.find((opt) => classifyApprovalOptionKind(opt) === 'allow_always') ??
+			options[0]
+		);
 	}
 
 	private async answerElicitation(
@@ -1692,8 +1656,6 @@ export class OmpSession implements HarnessSession {
 		}
 
 		this.lastTurnError = undefined;
-		this.canRetry = false;
-		this.lastUserPrompt = trimmed;
 
 		if (this.isRunning) {
 			this.appendUserMessage(trimmed, 'turn_steer');
@@ -1887,13 +1849,6 @@ export class OmpSession implements HarnessSession {
 		this.emitState();
 	}
 
-	private async retryTurn(): Promise<void> {
-		if (!this.lastUserPrompt || this.isRunning) {
-			return;
-		}
-		await this.sendPrompt(this.lastUserPrompt);
-	}
-
 	private async setModel(modelAlias: string, reasoningEffort?: string): Promise<void> {
 		if (!this.client) {
 			return;
@@ -1927,66 +1882,6 @@ export class OmpSession implements HarnessSession {
 			return;
 		}
 		await this.sendSlashCommand(wantsPlan ? '/plan on' : '/plan off');
-	}
-
-	private async cycleMode(): Promise<void> {
-		const nextMode = this.ompState.planModeEnabled ? 'default' : 'plan';
-		await this.setExecutionMode(nextMode);
-	}
-
-	private async setConfigOption(configId: string, value: string | boolean): Promise<void> {
-		if (!this.client) {
-			return;
-		}
-
-		switch (configId) {
-			case 'auto_compaction': {
-				const enabled = Boolean(value);
-				await this.client.sendCommand({ type: 'set_auto_compaction', enabled });
-				this.ompState = { ...this.ompState, autoCompactionEnabled: enabled };
-				this.emitState();
-				await this.refreshRuntimeState();
-				return;
-			}
-			case 'fast_mode': {
-				const enabled = Boolean(value);
-				await this.client.sendCommand({ type: 'set_fast_mode', enabled });
-				await this.refreshRuntimeState();
-				return;
-			}
-			case 'slow_mode': {
-				const enabled = Boolean(value);
-				await this.client.sendCommand({ type: 'set_slow_mode', enabled });
-				await this.refreshRuntimeState();
-				return;
-			}
-			case 'advisor': {
-				await this.sendSlashCommand(value ? '/advisor on' : '/advisor off');
-				return;
-			}
-			case 'extended_context': {
-				await this.sendSlashCommand(
-					value ? '/extended-context on' : '/extended-context off'
-				);
-				return;
-			}
-			case 'model_preset': {
-				const presetName = typeof value === 'string' ? value.trim() : '';
-				if (!presetName || presetName === '__none__') {
-					await this.sendSlashCommand('/modelpreset clear');
-				} else {
-					await this.sendSlashCommand(`/modelpreset switch ${presetName}`);
-				}
-				return;
-			}
-			case 'steering_mode': {
-				if (value === 'one-at-a-time' || value === 'all') {
-					await this.client.sendCommand({ type: 'set_steering_mode', mode: value });
-					await this.refreshRuntimeState();
-				}
-				return;
-			}
-		}
 	}
 
 	private async sendSlashCommand(command: string): Promise<void> {
@@ -2102,6 +1997,51 @@ export class OmpSession implements HarnessSession {
 		await this.syncInitialSessionState();
 		this.status = 'ready';
 		this.emitState();
+	}
+
+	private normalizeFilePath(filePath: string): string {
+		const resolved = path.resolve(filePath);
+		return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+	}
+
+	private async deleteSession(sessionId: string): Promise<void> {
+		const query = sessionId.trim();
+		if (!query) {
+			return;
+		}
+
+		let stored = this.storedSessionsById.get(query);
+		if (!stored) {
+			this.refreshSessionList(false);
+			stored = this.storedSessionsById.get(query);
+		}
+		if (!stored) {
+			this.pushNotice('error', `Could not find a saved OMP session matching "${query}".`);
+			return;
+		}
+
+		const isActiveSession =
+			stored.id === this.ompState.sessionId ||
+			(typeof this.ompState.sessionFile === 'string' &&
+				this.ompState.sessionFile.trim().length > 0 &&
+				this.normalizeFilePath(stored.filePath) ===
+					this.normalizeFilePath(this.ompState.sessionFile));
+
+		try {
+			if (isActiveSession) {
+				await this.startNewSession();
+			}
+			const deleter = this.options.sessionDeleter ?? deleteOmpSessionFile;
+			await deleter(stored.filePath);
+			this.refreshSessionList(false);
+			this.storedSessionsById.delete(stored.id);
+			if (this.sessionList) {
+				this.sessionList = this.sessionList.filter((s) => s.id !== stored.id);
+			}
+			this.emitState();
+		} catch (err) {
+			this.pushNotice('error', `Failed to delete session: ${formatErrorMessage(err)}`);
+		}
 	}
 
 	private async renameSession(title: string): Promise<void> {
@@ -2438,10 +2378,8 @@ export class OmpSession implements HarnessSession {
 		this.activeCompactionEntry = undefined;
 		this.pendingOptimisticUserText = undefined;
 		this.isRunning = false;
-		this.canRetry = false;
 		this.lastTurnError = undefined;
 		this.retrying = undefined;
-		this.statsData = undefined;
 	}
 
 	private deriveModels(): { models: ModelConfigView[]; activeModel?: ModelConfigView } {
@@ -2489,296 +2427,54 @@ export class OmpSession implements HarnessSession {
 		return { models, activeModel };
 	}
 
-	private deriveModes(): {
+	private deriveAgents(): {
+		agents: AgentSummary[];
+		activeAgent: AgentSummary;
+	} {
+		const agents: AgentSummary[] = [
+			{
+				name: 'default',
+				displayName: 'Default',
+				description: 'Standard coding agent',
+				agentType: 'agent',
+			},
+			{
+				name: 'plan',
+				displayName: 'Plan',
+				description: 'Read-only planning mode',
+				agentType: 'agent',
+			},
+		];
+		const activeAgent = this.ompState.planModeEnabled ? agents[1] : agents[0];
+		return { agents, activeAgent };
+	}
+
+	private deriveApprovalPolicies(): {
 		policies: ApprovalPolicySummary[];
 		activePolicy: ApprovalPolicySummary;
 	} {
 		const policies: ApprovalPolicySummary[] = [
 			{
-				name: 'default',
-				displayName: 'Default',
-				description: 'Standard OMP coding mode',
+				name: 'ask',
+				displayName: 'Ask every time',
+				description: 'Prompt before running tools that require approval',
 				safety: 'neutral',
 			},
 			{
-				name: 'plan',
-				displayName: 'Plan',
-				description: 'Read-only planning mode that drafts a plan before editing code',
-				safety: 'safe',
+				name: 'auto',
+				displayName: 'Auto-approve',
+				description: 'Automatically approve tool permission prompts',
+				safety: 'yolo',
 			},
 		];
-		const activePolicy = this.ompState.planModeEnabled ? policies[1] : policies[0];
+		const activePolicy = this.autoApprove ? policies[1] : policies[0];
 		return { policies, activePolicy };
-	}
-
-	private deriveConfigOptions(): HarnessConfigOption[] {
-		const options: HarnessConfigOption[] = [];
-
-		options.push({
-			id: 'auto_compaction',
-			name: 'Auto-compact',
-			description: 'Automatically compact context when approaching the compaction threshold',
-			category: 'context',
-			type: 'boolean',
-			currentValue: Boolean(this.ompState.autoCompactionEnabled),
-		});
-
-		const advisorModels = (this.ompState.advisors ?? [])
-			.map((a) => (a.model?.id ? `${a.name}: ${a.model.id}` : a.name))
-			.join(', ');
-		options.push({
-			id: 'advisor',
-			name: 'Advisor',
-			description: advisorModels
-				? `Passive turn reviewer (${advisorModels})`
-				: 'Enable the OMP advisor runtime to review turns',
-			category: 'runtime',
-			type: 'boolean',
-			currentValue: Boolean(this.ompState.advisorEnabled),
-		});
-
-		options.push({
-			id: 'extended_context',
-			name: 'Extended context',
-			description: 'Enable extended context window for supported models',
-			category: 'context',
-			type: 'boolean',
-			currentValue: Boolean(this.ompState.extendedContextEnabled),
-		});
-
-		if (this.ompState.fastModeSupported || this.ompState.fastModeEnabled) {
-			options.push({
-				id: 'fast_mode',
-				name: 'Fast',
-				description: 'Use priority/fast inference tier',
-				category: 'speed',
-				type: 'boolean',
-				currentValue: Boolean(this.ompState.fastModeEnabled),
-			});
-		}
-
-		if (this.ompState.slowModeSupported || this.ompState.slowModeEnabled) {
-			options.push({
-				id: 'slow_mode',
-				name: 'Slow',
-				description: 'Use flex / low-priority inference tier',
-				category: 'speed',
-				type: 'boolean',
-				currentValue: Boolean(this.ompState.slowModeEnabled),
-			});
-		}
-
-		const presets = this.ompState.modelPresets;
-		if (presets && Array.isArray(presets.names) && presets.names.length > 0) {
-			options.push({
-				id: 'model_preset',
-				name: 'Preset',
-				description: 'Switch saved OMP model preset',
-				category: 'model',
-				type: 'select',
-				currentValue: presets.active ?? '__none__',
-				options: [
-					{ value: '__none__', name: 'None' },
-					...presets.names.map((name) => ({ value: name, name })),
-				],
-			});
-		}
-
-		if (this.ompState.steeringMode) {
-			options.push({
-				id: 'steering_mode',
-				name: 'Steering',
-				description: 'How queued steering messages are delivered during a turn',
-				category: 'runtime',
-				type: 'select',
-				currentValue:
-					this.ompState.steeringMode === 'all' ? 'all' : 'one-at-a-time',
-				options: [
-					{ value: 'one-at-a-time', name: 'One at a time' },
-					{ value: 'all', name: 'All at once' },
-				],
-			});
-		}
-
-		return options;
-	}
-
-	private derivePlans(): HarnessPlan[] {
-		const phases = this.ompState.todoPhases;
-		if (!Array.isArray(phases) || phases.length === 0) {
-			return [];
-		}
-
-		const multiPhase = phases.length > 1;
-		const entries: HarnessPlanEntry[] = [];
-		for (const phase of phases) {
-			if (!phase || !Array.isArray(phase.tasks)) {
-				continue;
-			}
-			for (const task of phase.tasks) {
-				if (!task || typeof task.content !== 'string') {
-					continue;
-				}
-				const content =
-					multiPhase && phase.name
-						? `[${phase.name}] ${task.content}`
-						: task.content;
-				entries.push({
-					content,
-					priority: task.priority,
-					status: normalizeTodoStatus(task.status),
-				});
-			}
-		}
-
-		if (entries.length === 0) {
-			return [];
-		}
-
-		return [
-			{
-				id: 'omp-todos',
-				type: 'items',
-				entries,
-			},
-		];
-	}
-
-	private deriveStatusBadges(): HarnessStatusBadge[] {
-		const badges: HarnessStatusBadge[] = [];
-
-		if (this.ompState.planModeEnabled) {
-			badges.push({
-				id: 'plan',
-				label: 'Plan',
-				tone: 'accent',
-				title: 'OMP Plan mode is active (read-only planning)',
-			});
-		}
-
-		const goal = this.ompState.goal;
-		if (goal && typeof goal === 'object') {
-			const objective =
-				(typeof goal.objective === 'string' && goal.objective) ||
-				(typeof goal.title === 'string' && goal.title) ||
-				'Active';
-			const paused = Boolean(goal.paused) || goal.status === 'paused';
-			badges.push({
-				id: 'goal',
-				label: paused ? `Goal (paused)` : `Goal: ${clipText(objective, 28)}`,
-				tone: paused ? 'warning' : 'accent',
-				title: `OMP Goal: ${objective}`,
-			});
-		}
-
-		const loop = this.ompState.loop;
-		if (loop && typeof loop === 'object' && loop.active !== false) {
-			const iter = typeof loop.iteration === 'number' ? loop.iteration : undefined;
-			const maxIter = typeof loop.maxIterations === 'number' ? loop.maxIterations : undefined;
-			const label =
-				iter !== undefined
-					? maxIter !== undefined
-						? `Loop ${iter}/${maxIter}`
-						: `Loop #${iter}`
-					: loop.paused
-						? 'Loop (paused)'
-						: 'Loop';
-			badges.push({
-				id: 'loop',
-				label,
-				tone: loop.paused ? 'warning' : 'accent',
-				title: typeof loop.prompt === 'string' ? `OMP Loop: ${loop.prompt}` : 'OMP Loop active',
-			});
-		}
-
-		if (this.ompState.modelPresets?.active) {
-			badges.push({
-				id: 'preset',
-				label: `Preset: ${this.ompState.modelPresets.active}`,
-				tone: 'neutral',
-				title: `Active OMP model preset: ${this.ompState.modelPresets.active}`,
-			});
-		}
-
-		if (this.ompState.fastModeActive) {
-			badges.push({
-				id: 'fast',
-				label: 'Fast',
-				tone: 'accent',
-				title: 'Fast priority tier active',
-			});
-		}
-
-		const queuedCount = this.ompState.queuedMessageCount ?? 0;
-		if (queuedCount > 0) {
-			badges.push({
-				id: 'queued',
-				label: `Queued: ${queuedCount}`,
-				tone: 'warning',
-				title: `${queuedCount} queued message(s) waiting to deliver`,
-			});
-		}
-
-		if (
-			typeof this.ompState.tokensPerSecond === 'number' &&
-			Number.isFinite(this.ompState.tokensPerSecond) &&
-			this.ompState.tokensPerSecond > 0
-		) {
-			badges.push({
-				id: 'tps',
-				label: `${Math.round(this.ompState.tokensPerSecond)} tok/s`,
-				tone: 'neutral',
-				title: 'Recent decode throughput',
-			});
-		}
-
-		return badges;
-	}
-
-	private buildStatsSnapshot(): { stats?: AgentStatsSnapshot; contextWindow: number } {
-		const contextUsage = this.ompState.contextUsage ?? this.statsData?.contextUsage;
-		const contextWindow =
-			contextUsage?.contextWindow ?? this.ompState.model?.contextWindow ?? 0;
-		const contextTokens = contextUsage?.tokens ?? 0;
-		const tokens = this.statsData?.tokens;
-
-		if (contextWindow <= 0 && contextTokens <= 0 && !tokens) {
-			return { stats: undefined, contextWindow: 0 };
-		}
-
-		return {
-			contextWindow,
-			stats: {
-				steps: this.statsData?.assistantMessages ?? 0,
-				sessionPromptTokens: tokens?.input ?? contextTokens,
-				sessionCompletionTokens: tokens?.output ?? 0,
-				sessionCachedTokens: tokens?.cacheRead ?? 0,
-				toolCallsAgreed: this.statsData?.toolCalls ?? 0,
-				toolCallsRejected: 0,
-				toolCallsFailed: 0,
-				toolCallsSucceeded: this.statsData?.toolResults ?? 0,
-				contextTokens,
-				lastTurnPromptTokens: 0,
-				lastTurnCompletionTokens: 0,
-				lastTurnCachedTokens: 0,
-				lastTurnDuration: 0,
-				tokensPerSecond: this.ompState.tokensPerSecond ?? 0,
-			},
-		};
 	}
 
 	private buildUiState(): HarnessUiState {
 		const { models, activeModel } = this.deriveModels();
-		const { policies, activePolicy } = this.deriveModes();
-		const configOptions = this.deriveConfigOptions();
-		const plans = this.derivePlans();
-		const statusBadges = this.deriveStatusBadges();
-		const { stats, contextWindow } = this.buildStatsSnapshot();
-		const costAmount = this.statsData?.cost;
-		const usageCost =
-			typeof costAmount === 'number' && Number.isFinite(costAmount) && costAmount > 0
-				? { amount: costAmount, currency: 'USD' }
-				: undefined;
+		const { agents, activeAgent } = this.deriveAgents();
+		const { policies, activePolicy } = this.deriveApprovalPolicies();
 
 		const title = this.sessionTitle || 'OMP';
 
@@ -2786,15 +2482,13 @@ export class OmpSession implements HarnessSession {
 			harnessId: this.id,
 			displayName: 'OMP',
 			settingsQuery: 'omvs.omp.executablePath',
-			composerPlaceholder: 'Ask OMP… (/ for commands, ! for bash, Shift+Tab for Plan mode)',
-			modeLabel: 'Mode (Shift+Tab to cycle)',
+			composerPlaceholder: 'Ask OMP… (/ for commands, ! for bash)',
 			status: this.status,
 			cwd: this.parsedArgs.cwd,
 			sessionId: this.ompState.sessionId,
 			title,
 			history: [...this.history],
 			isRunning: this.isRunning,
-			canRetry: this.canRetry,
 			lastTurnError: this.lastTurnError,
 			retrying: this.retrying,
 			activeCallbacks: [...this.activeCallbacks],
@@ -2802,23 +2496,14 @@ export class OmpSession implements HarnessSession {
 			activeModel,
 			approvalPolicies: policies,
 			activeApprovalPolicy: activePolicy,
-			agents: [],
+			agents,
+			activeAgent,
 			commands: this.commands,
 			builtinCommands: [...BUILTIN_OMP_COMMANDS],
-			skills: [],
-			stats,
-			contextWindow,
-			usageCost,
-			statusBadges: statusBadges.length > 0 ? statusBadges : undefined,
-			plans: plans.length > 0 ? plans : undefined,
-			configOptions: configOptions.length > 0 ? configOptions : undefined,
 			capabilities: {
-				canForkSession: false,
-				canRenameSession: true,
-				canCycleMode: true,
+				canDeleteSession: true,
 				supportsSteer: true,
 			},
-			validationWarnings: [],
 			notices: [...this.notices],
 			sessionList: this.sessionList,
 			errorMessage: this.errorMessage,

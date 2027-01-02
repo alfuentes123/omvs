@@ -1,5 +1,4 @@
 import type {
-	AgentStatsSnapshot,
 	AgentSummary,
 	ApprovalDecisionType,
 	ApprovalPolicySummary,
@@ -10,7 +9,6 @@ import type {
 	PublicHistoryEntry,
 	PublicRetryState,
 	PublicSession,
-	SkillSummary,
 	UserAnswer,
 	WorkspaceTrustDecision,
 	WorkspaceTrustDetails,
@@ -75,69 +73,8 @@ export interface HarnessAuthDetails {
 	isAuthenticating?: boolean;
 }
 
-export interface HarnessPlanEntry {
-	content: string;
-	priority?: 'high' | 'medium' | 'low';
-	status: 'pending' | 'in_progress' | 'completed';
-}
-
-export type HarnessPlan =
-	| {
-			id: string;
-			type: 'items';
-			entries: HarnessPlanEntry[];
-	  }
-	| {
-			id: string;
-			type: 'markdown';
-			content: string;
-			path?: string | null;
-	  };
-
-export interface HarnessConfigSelectChoice {
-	value: string;
-	name: string;
-	description?: string;
-	group?: string;
-}
-
-export type HarnessConfigOption =
-	| {
-			id: string;
-			name: string;
-			description?: string;
-			category?: string;
-			type: 'select';
-			currentValue: string;
-			options: HarnessConfigSelectChoice[];
-	  }
-	| {
-			id: string;
-			name: string;
-			description?: string;
-			category?: string;
-			type: 'boolean';
-			currentValue: boolean;
-	  };
-
-export interface HarnessUsageCost {
-	amount: number;
-	currency: string;
-}
-
-export interface HarnessStatusBadge {
-	id: string;
-	label: string;
-	tone?: 'neutral' | 'accent' | 'warning';
-	title?: string;
-}
-
 export interface HarnessUiCapabilities {
-	canForkSession?: boolean;
-	canRenameSession?: boolean;
 	canDeleteSession?: boolean;
-	canCompactSession?: boolean;
-	canCycleMode?: boolean;
 	supportsSteer?: boolean;
 }
 
@@ -146,7 +83,6 @@ export interface HarnessUiState {
 	displayName?: string;
 	settingsQuery?: string;
 	composerPlaceholder?: string;
-	modeLabel?: string;
 	status: HarnessUiStatus;
 	cwd: string;
 	sessionId?: string;
@@ -154,7 +90,6 @@ export interface HarnessUiState {
 	history: PublicHistoryEntry[];
 	activeTurnId?: string;
 	isRunning: boolean;
-	canRetry: boolean;
 	lastTurnError?: string;
 	retrying?: PublicRetryState;
 	activeCallbacks: PublicCallbackEntry[];
@@ -166,15 +101,7 @@ export interface HarnessUiState {
 	activeAgent?: AgentSummary;
 	commands: CommandSummary[];
 	builtinCommands?: CommandSummary[];
-	skills: SkillSummary[];
-	stats?: AgentStatsSnapshot;
-	contextWindow: number;
-	usageCost?: HarnessUsageCost;
-	statusBadges?: HarnessStatusBadge[];
-	plans?: HarnessPlan[];
-	configOptions?: HarnessConfigOption[];
 	capabilities?: HarnessUiCapabilities;
-	validationWarnings: string[];
 	notices: HarnessNotice[];
 	trustDetails?: WorkspaceTrustDetails;
 	authDetails?: HarnessAuthDetails;
@@ -186,12 +113,9 @@ export interface HarnessUiState {
 export type HarnessAction =
 	| { type: 'sendPrompt'; text: string }
 	| { type: 'interruptTurn' }
-	| { type: 'retryTurn' }
 	| { type: 'setModel'; modelAlias: string; reasoningEffort?: string; sessionOnly?: boolean }
 	| { type: 'setApprovalPolicy'; policyName: string }
 	| { type: 'setAgent'; agentName: string }
-	| { type: 'setConfigOption'; configId: string; value: string | boolean }
-	| { type: 'cycleMode' }
 	| {
 			type: 'answerApproval';
 			callbackId: string;
@@ -216,12 +140,7 @@ export type HarnessAction =
 	| { type: 'listSessions' }
 	| { type: 'resumeSession'; sessionId: string }
 	| { type: 'newSession' }
-	| { type: 'forkSession'; sessionId?: string }
-	| { type: 'renameSession'; sessionId?: string; title: string }
 	| { type: 'deleteSession'; sessionId: string }
-	| { type: 'compactSession'; extraInstructions?: string }
-	| { type: 'clearHistory' }
-	| { type: 'reloadConfig' }
 	| { type: 'resolveTrust'; decision: WorkspaceTrustDecision }
 	| { type: 'authenticate'; methodId: string; apiKey?: string }
 	| { type: 'dismissNotice'; id: string }

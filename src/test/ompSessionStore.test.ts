@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
+	deleteOmpSessionFile,
 	listOmpSessions,
 	resolveOmpSessionsRoot,
 	toPublicOmpSession,
@@ -181,5 +182,19 @@ suite('ompSessionStore', () => {
 			}),
 			[]
 		);
+	});
+
+	test('deleteOmpSessionFile removes existing files and returns false when missing', async () => {
+		const filePath = writeSession(path.join('project-a', 'to-delete.jsonl'), [
+			{ type: 'session', id: 'delete-me', cwd: projectDir, timestamp: '2026-12-29T10:00:00.000Z' },
+		]);
+		assert.strictEqual(fs.existsSync(filePath), true);
+
+		const deleted = await deleteOmpSessionFile(filePath);
+		assert.strictEqual(deleted, true);
+		assert.strictEqual(fs.existsSync(filePath), false);
+
+		const deletedAgain = await deleteOmpSessionFile(filePath);
+		assert.strictEqual(deletedAgain, false);
 	});
 });

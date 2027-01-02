@@ -13,6 +13,7 @@ const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity 
 let activeModelAlias = 'mistral-small';
 let activeThinking = 'medium';
 let activePolicy = 'ask';
+let activeAgentName = 'default';
 
 function send(msg) {
 	process.stdout.write(JSON.stringify(msg) + '\\n');
@@ -43,6 +44,11 @@ function makeRuntime() {
 		{ name: 'auto-approve', displayName: 'Auto Approve', description: 'Auto approve', safety: 'yolo' },
 	];
 	const activeApprovalPolicy = policies.find((p) => p.name === activePolicy) || policies[0];
+	const agents = [
+		{ name: 'default', displayName: 'Default', description: 'Default agent', agentType: 'agent' },
+		{ name: 'plan', displayName: 'Plan', description: 'Planning agent', agentType: 'agent' },
+	];
+	const activeAgent = agents.find((a) => a.name === activeAgentName) || agents[0];
 	return {
 		config: {
 			activeModel,
@@ -51,13 +57,16 @@ function makeRuntime() {
 			models,
 			validationWarnings: [],
 		},
-		activeAgent: { name: 'default', displayName: 'Default', description: 'Default agent', agentType: 'agent' },
-		agents: [
-			{ name: 'default', displayName: 'Default', description: 'Default agent', agentType: 'agent' },
-		],
+		activeAgent,
+		agents,
 		activeApprovalPolicy,
 		approvalPolicies: policies,
-		skills: [],
+		skills: [
+			{ name: 'review', description: 'Review changes', prompt: 'Review', userInvocable: true, enabled: true },
+			{ name: 'Compact', description: 'Duplicate of server command', prompt: 'Compact', userInvocable: true, enabled: true },
+			{ name: 'internal-only', description: 'Hidden skill', prompt: 'Hidden', userInvocable: false, enabled: true },
+			{ name: 'disabled-skill', description: 'Disabled skill', prompt: 'Disabled', userInvocable: true, enabled: false },
+		],
 		tools: [{ name: 'bash' }],
 		stats: {
 			steps: 1,
@@ -152,6 +161,14 @@ rl.on('line', (line) => {
 			});
 			break;
 		case 'config/model/write':
+			if (msg.params.reasoningEffort === '') {
+				send({
+					jsonrpc: '2.0',
+					id: msg.id,
+					error: { code: 'invalid_params', message: 'reasoningEffort must not be empty string' },
+				});
+				break;
+			}
 			if (msg.params.modelAlias) activeModelAlias = msg.params.modelAlias;
 			if (msg.params.reasoningEffort) activeThinking = msg.params.reasoningEffort;
 			send({
@@ -166,6 +183,31 @@ rl.on('line', (line) => {
 				jsonrpc: '2.0',
 				id: msg.id,
 				result: { runtime: makeRuntime(), status: 'applied' },
+			});
+			break;
+		case 'session/agent/update':
+			activeAgentName = msg.params.agentName;
+			send({
+				jsonrpc: '2.0',
+				id: msg.id,
+				result: { runtime: makeRuntime(), status: 'applied' },
+			});
+			break;
+		case 'session/list':
+			send({
+				jsonrpc: '2.0',
+				id: msg.id,
+				result: {
+					items: [
+						{
+							id: 'sess-mock-1',
+							title: 'Mock Session',
+							status: { type: 'idle' },
+							createdAt: 1000,
+							updatedAt: 1000,
+						},
+					],
+				},
 			});
 			break;
 		case 'turn/start':
@@ -350,11 +392,46 @@ suite('VibeSession integration (mock vibe-app-server)', () => {
 			await session.start();
 			const ready = await readyPromise;
 			assert.strictEqual(ready.sessionId, 'sess-mock-1');
+			assert.strictEqual(ready.capabilities?.canDeleteSession, false);
+			assert.strictEqual(ready.capabilities?.supportsSteer, true);
 			assert.strictEqual(ready.models.length, 2);
 			assert.strictEqual(ready.activeModel?.alias, 'mistral-small');
+			assert.strictEqual(ready.approvalPolicies.length, 2);
 			assert.strictEqual(ready.activeApprovalPolicy?.name, 'ask');
+			assert.strictEqual(ready.agents.length, 2);
+			assert.strictEqual(ready.activeAgent?.name, 'default');
+			assert.ok(ready.builtinCommands && ready.builtinCommands.length === 7);
+			assert.deepStrictEqual(
+				ready.builtinCommands.map((c) => c.name),
+				['compact', 'clear', 'reload', 'retry', 'log', 'usage', 'help']
+			);
+			assert.deepStrictEqual(
+				ready.commands.map((c) => c.name),
+				['compact', 'review']
+			);
 
-			// Switch model & reasoning effort
+			// List sessions
+			const afterListPromise = waitForState(
+				session,
+				(s) => Array.isArray(s.sessionList) && s.sessionList.length === 1
+			);
+			await session.handleAction({ type: 'listSessions' });
+			const afterList = await afterListPromise;
+			assert.strictEqual(afterList.sessionList?.[0]?.id, 'sess-mock-1');
+
+			// Switch agent
+			const afterAgentPromise = waitForState(
+				session,
+				(s) => s.activeAgent?.name === 'plan'
+			);
+			await session.handleAction({
+				type: 'setAgent',
+				agentName: 'plan',
+			});
+			const afterAgent = await afterAgentPromise;
+			assert.strictEqual(afterAgent.activeAgent?.displayName, 'Plan');
+
+			// Switch model & reasoning effort (also verify empty reasoningEffort is normalized to null)
 			const afterModelPromise = waitForState(
 				session,
 				(s) => s.activeModel?.alias === 'mistral-large-4' && s.activeModel?.thinking === 'high'
@@ -367,6 +444,20 @@ suite('VibeSession integration (mock vibe-app-server)', () => {
 			});
 			const afterModel = await afterModelPromise;
 			assert.strictEqual(afterModel.activeModel?.displayName, 'Mistral Large 4');
+
+			const afterEmptyEffortPromise = waitForState(
+				session,
+				(s) => s.activeModel?.alias === 'mistral-small'
+			);
+			await session.handleAction({
+				type: 'setModel',
+				modelAlias: 'mistral-small',
+				reasoningEffort: '',
+				sessionOnly: false,
+			});
+			const afterEmptyEffort = await afterEmptyEffortPromise;
+			assert.strictEqual(afterEmptyEffort.activeModel?.alias, 'mistral-small');
+			assert.strictEqual(afterEmptyEffort.notices.length, 0);
 
 			// Switch approval policy
 			const afterPolicyPromise = waitForState(
@@ -412,12 +503,11 @@ suite('VibeSession integration (mock vibe-app-server)', () => {
 			// Interrupt running turn
 			const afterInterruptPromise = waitForState(
 				session,
-				(s) => !s.isRunning && s.canRetry
+				(s) => !s.isRunning
 			);
 			await session.handleAction({ type: 'interruptTurn' });
 			const afterInterrupt = await afterInterruptPromise;
 			assert.strictEqual(afterInterrupt.isRunning, false);
-			assert.strictEqual(afterInterrupt.canRetry, true);
 		} finally {
 			await session.dispose();
 		}

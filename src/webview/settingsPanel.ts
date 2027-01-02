@@ -210,7 +210,7 @@ export class SettingsPanel {
 		const autoGuiSub = document.createElement('div');
 		autoGuiSub.className = 'settings-row-sub';
 		autoGuiSub.textContent =
-			'Switch terminal tabs to a native GUI when  supported.';
+			'Open supported CLI agents in the native GUI instead of raw terminal.';
 		autoGuiText.append(autoGuiName, autoGuiSub);
 
 		const autoGuiSwitch = document.createElement('span');
