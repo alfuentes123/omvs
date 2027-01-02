@@ -1,5 +1,4 @@
 import type {
-	AgentStatsSnapshot,
 	AgentSummary,
 	ApprovalDecisionType,
 	ApprovalPolicySummary,
@@ -10,13 +9,12 @@ import type {
 	PublicHistoryEntry,
 	PublicRetryState,
 	PublicSession,
-	SkillSummary,
 	UserAnswer,
 	WorkspaceTrustDecision,
 	WorkspaceTrustDetails,
 } from './harnesses/vibe/wireTypes';
 
-export type HarnessId = 'vibe';
+export type HarnessId = 'vibe' | 'antigravity' | 'opencode' | 'omp';
 
 export interface LaunchOption {
 	name: string;
@@ -57,12 +55,34 @@ export interface HarnessNotice {
 export type HarnessUiStatus =
 	| 'connecting'
 	| 'needs_trust'
+	| 'needs_auth'
 	| 'picking_session'
 	| 'ready'
 	| 'error';
 
+export interface HarnessAuthMethod {
+	id: string;
+	name: string;
+	description?: string;
+	type?: string;
+}
+
+export interface HarnessAuthDetails {
+	methods: HarnessAuthMethod[];
+	message?: string;
+	isAuthenticating?: boolean;
+}
+
+export interface HarnessUiCapabilities {
+	canDeleteSession?: boolean;
+	supportsSteer?: boolean;
+}
+
 export interface HarnessUiState {
 	harnessId: HarnessId;
+	displayName?: string;
+	settingsQuery?: string;
+	composerPlaceholder?: string;
 	status: HarnessUiStatus;
 	cwd: string;
 	sessionId?: string;
@@ -70,7 +90,6 @@ export interface HarnessUiState {
 	history: PublicHistoryEntry[];
 	activeTurnId?: string;
 	isRunning: boolean;
-	canRetry: boolean;
 	lastTurnError?: string;
 	retrying?: PublicRetryState;
 	activeCallbacks: PublicCallbackEntry[];
@@ -81,12 +100,11 @@ export interface HarnessUiState {
 	agents: AgentSummary[];
 	activeAgent?: AgentSummary;
 	commands: CommandSummary[];
-	skills: SkillSummary[];
-	stats?: AgentStatsSnapshot;
-	contextWindow: number;
-	validationWarnings: string[];
+	builtinCommands?: CommandSummary[];
+	capabilities?: HarnessUiCapabilities;
 	notices: HarnessNotice[];
 	trustDetails?: WorkspaceTrustDetails;
+	authDetails?: HarnessAuthDetails;
 	sessionList?: PublicSession[];
 	errorMessage?: string;
 	hasUnderlyingTerminal: boolean;
@@ -95,7 +113,6 @@ export interface HarnessUiState {
 export type HarnessAction =
 	| { type: 'sendPrompt'; text: string }
 	| { type: 'interruptTurn' }
-	| { type: 'retryTurn' }
 	| { type: 'setModel'; modelAlias: string; reasoningEffort?: string; sessionOnly?: boolean }
 	| { type: 'setApprovalPolicy'; policyName: string }
 	| { type: 'setAgent'; agentName: string }
@@ -103,6 +120,7 @@ export type HarnessAction =
 			type: 'answerApproval';
 			callbackId: string;
 			decisionType: ApprovalDecisionType;
+			optionId?: string;
 			pathScope?: PathGrantScope | null;
 			allowOutsideDefaultScope?: boolean;
 			feedback?: string | null;
@@ -113,13 +131,18 @@ export type HarnessAction =
 			answers: UserAnswer[];
 			cancelled: boolean;
 	  }
+	| {
+			type: 'answerElicitation';
+			callbackId: string;
+			action: 'accept' | 'decline' | 'cancel';
+			content?: Record<string, unknown>;
+	  }
 	| { type: 'listSessions' }
 	| { type: 'resumeSession'; sessionId: string }
 	| { type: 'newSession' }
-	| { type: 'compactSession'; extraInstructions?: string }
-	| { type: 'clearHistory' }
-	| { type: 'reloadConfig' }
+	| { type: 'deleteSession'; sessionId: string }
 	| { type: 'resolveTrust'; decision: WorkspaceTrustDecision }
+	| { type: 'authenticate'; methodId: string; apiKey?: string }
 	| { type: 'dismissNotice'; id: string }
 	| { type: 'retryConnect' };
 

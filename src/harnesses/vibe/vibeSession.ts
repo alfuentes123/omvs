@@ -19,7 +19,6 @@ import { applyJsonPatch } from './jsonPatch';
 import { isInteractiveVibeInvocation, parseVibeArgs, type ParsedVibeArgs } from './vibeArgs';
 import type {
 	AccountReadResponse,
-	AgentStatsSnapshot,
 	CommandSummary,
 	ConfigWriteResponse,
 	JsonPatchOperation,
@@ -40,6 +39,16 @@ import type {
 
 const EMIT_COALESCE_MS = 32;
 const COMPACT_TIMEOUT_MS = 120_000;
+
+const BUILTIN_VIBE_COMMANDS: readonly CommandSummary[] = [
+	{ name: 'compact', description: 'Compact conversation context', inputHint: '[instructions]' },
+	{ name: 'clear', description: 'Clear conversation history' },
+	{ name: 'reload', description: 'Reload Vibe configuration' },
+	{ name: 'retry', description: 'Retry the last failed or interrupted turn' },
+	{ name: 'log', description: 'Show session log file path' },
+	{ name: 'usage', description: 'Show account plan and usage' },
+	{ name: 'help', description: 'Show available commands' },
+];
 
 export interface VibeSessionOptions extends HarnessCreateSessionOptions {
 	readonly createClient?: (options: VibeAppServerClientOptions) => VibeAppServerClient;
@@ -76,13 +85,10 @@ export class VibeSession implements HarnessSession {
 	private runtime: RuntimeSnapshot | undefined;
 	private sessionLog: SessionLogSummary | undefined;
 	private commands: CommandSummary[] = [];
-	private statsOverride: AgentStatsSnapshot | undefined;
-	private contextWindowOverride: number | undefined;
 	private activeCallbacks: PublicCallbackEntry[] = [];
 	private retrying: PublicRetryState | undefined;
 	private activeTurnId: string | undefined;
 	private isRunning = false;
-	private canRetry = false;
 	private lastTurnError: string | undefined;
 	private notices: HarnessNotice[] = [];
 	private noticeSeq = 0;
@@ -130,10 +136,6 @@ export class VibeSession implements HarnessSession {
 				await this.handleInterruptTurn();
 				return;
 			}
-			case 'retryTurn': {
-				await this.handleRetryTurn();
-				return;
-			}
 			case 'setModel': {
 				await this.handleSetModel(action.modelAlias, action.reasoningEffort, action.sessionOnly);
 				return;
@@ -171,18 +173,6 @@ export class VibeSession implements HarnessSession {
 					mode: 'new',
 					includeInitialPrompt: false,
 				});
-				return;
-			}
-			case 'compactSession': {
-				await this.handleCompactSession(action.extraInstructions ?? '');
-				return;
-			}
-			case 'clearHistory': {
-				await this.handleClearHistory();
-				return;
-			}
-			case 'reloadConfig': {
-				await this.handleReloadConfig();
 				return;
 			}
 			case 'resolveTrust': {
@@ -234,7 +224,6 @@ export class VibeSession implements HarnessSession {
 		this.retrying = undefined;
 		this.activeTurnId = undefined;
 		this.isRunning = false;
-		this.canRetry = false;
 		this.lastTurnError = undefined;
 		this.flushEmit();
 
@@ -392,8 +381,6 @@ export class VibeSession implements HarnessSession {
 		this.runtime = runtimeResponse.runtime;
 		this.sessionLog = runtimeResponse.sessionLog;
 		this.commands = commandsResponse.commands ?? [];
-		this.statsOverride = undefined;
-		this.contextWindowOverride = undefined;
 		this.status = 'ready';
 		this.errorMessage = undefined;
 		this.flushEmit();
@@ -570,11 +557,6 @@ export class VibeSession implements HarnessSession {
 					}
 					this.isRunning = false;
 					this.retrying = undefined;
-					this.canRetry = Boolean(
-						turn.retryable ||
-							turn.status === 'interrupted' ||
-							turn.status === 'failed'
-					);
 					this.lastTurnError = turn.error?.message;
 					this.flushEmit();
 				}
@@ -587,25 +569,10 @@ export class VibeSession implements HarnessSession {
 				this.flushEmit();
 				return;
 			}
-			case 'session/statsUpdated': {
-				const stats = params.stats as AgentStatsSnapshot | undefined;
-				const contextWindow =
-					typeof params.contextWindow === 'number' ? params.contextWindow : undefined;
-				if (stats) {
-					this.statsOverride = stats;
-				}
-				if (contextWindow !== undefined) {
-					this.contextWindowOverride = contextWindow;
-				}
-				this.scheduleEmit();
-				return;
-			}
 			case 'runtime/updated': {
 				const runtime = params.runtime as RuntimeSnapshot | undefined;
 				if (runtime) {
 					this.runtime = runtime;
-					this.statsOverride = undefined;
-					this.contextWindowOverride = undefined;
 					this.flushEmit();
 				}
 				return;
@@ -683,17 +650,17 @@ export class VibeSession implements HarnessSession {
 					return;
 				}
 				case '/help': {
-					const available = [
-						'/compact [instructions] — Compact conversation context',
-						'/clear — Clear conversation history',
-						'/reload — Reload Vibe configuration',
-						'/retry — Retry the last failed/interrupted turn',
-						'/log — Show session log file path',
-						'/usage — Show account plan and usage',
-						...this.commands.map(
-							(c) => `/${c.name.replace(/^\//, '')} — ${c.description}`
-						),
-					];
+					const seen = new Set<string>();
+					const available: string[] = [];
+					for (const c of [...BUILTIN_VIBE_COMMANDS, ...this.buildCommands()]) {
+						const normalized = c.name.replace(/^\/+/, '').toLowerCase();
+						if (!normalized || seen.has(normalized)) {
+							continue;
+						}
+						seen.add(normalized);
+						const hint = c.inputHint ? ` ${c.inputHint}` : '';
+						available.push(`/${normalized}${hint} — ${c.description}`);
+					}
 					this.pushNotice('info', available.join('\n'));
 					return;
 				}
@@ -784,7 +751,7 @@ export class VibeSession implements HarnessSession {
 			const response = await this.client.request<ConfigWriteResponse>('config/model/write', {
 				sessionId: this.sessionId,
 				modelAlias,
-				reasoningEffort: reasoningEffort ?? null,
+				reasoningEffort: reasoningEffort || null,
 				sessionOnly,
 			});
 			if (response.runtime) {
@@ -1057,8 +1024,6 @@ export class VibeSession implements HarnessSession {
 			});
 			this.runtime = runtimeResponse.runtime;
 			this.sessionLog = runtimeResponse.sessionLog;
-			this.statsOverride = undefined;
-			this.contextWindowOverride = undefined;
 			this.flushEmit();
 		} catch {
 			// Best-effort refresh.
@@ -1136,11 +1101,6 @@ export class VibeSession implements HarnessSession {
 				this.activeTurnId = latestTurn.id;
 				this.isRunning = true;
 			}
-			this.canRetry = Boolean(
-				latestTurn.retryable ||
-					latestTurn.status === 'interrupted' ||
-					latestTurn.status === 'failed'
-			);
 			this.lastTurnError = latestTurn.error?.message;
 		}
 	}
@@ -1230,6 +1190,36 @@ export class VibeSession implements HarnessSession {
 		return `Failed to start Mistral Vibe: ${rawMessage}${stderrBlock}`;
 	}
 
+	private buildCommands(): CommandSummary[] {
+		const merged = new Map<string, CommandSummary>();
+		for (const cmd of this.commands) {
+			const trimmed = cmd.name.trim().replace(/^\/+/, '');
+			const normalized = trimmed.toLowerCase();
+			if (!normalized || merged.has(normalized)) {
+				continue;
+			}
+			merged.set(normalized, {
+				...cmd,
+				name: trimmed,
+			});
+		}
+		for (const skill of this.runtime?.skills ?? []) {
+			if (skill.userInvocable === false || skill.enabled === false) {
+				continue;
+			}
+			const trimmed = skill.name.trim().replace(/^\/+/, '');
+			const normalized = trimmed.toLowerCase();
+			if (!normalized || merged.has(normalized)) {
+				continue;
+			}
+			merged.set(normalized, {
+				name: trimmed,
+				description: skill.description,
+			});
+		}
+		return [...merged.values()];
+	}
+
 	private buildUiState(): HarnessUiState {
 		const runtime = this.runtime;
 		const title =
@@ -1239,6 +1229,9 @@ export class VibeSession implements HarnessSession {
 
 		return {
 			harnessId: this.id,
+			displayName: 'Mistral Vibe',
+			settingsQuery: 'omvs.vibe.executablePath',
+			composerPlaceholder: 'Ask Mistral Vibe… (type / for commands)',
 			status: this.status,
 			cwd: this.parsedArgs.cwd,
 			sessionId: this.sessionId,
@@ -1246,7 +1239,6 @@ export class VibeSession implements HarnessSession {
 			history: this.sessionState?.history ? [...this.sessionState.history] : [],
 			activeTurnId: this.activeTurnId,
 			isRunning: this.isRunning,
-			canRetry: this.canRetry,
 			lastTurnError: this.lastTurnError,
 			retrying: this.retrying,
 			activeCallbacks: [...this.activeCallbacks],
@@ -1256,11 +1248,12 @@ export class VibeSession implements HarnessSession {
 			activeApprovalPolicy: runtime?.activeApprovalPolicy,
 			agents: runtime?.agents ?? [],
 			activeAgent: runtime?.activeAgent,
-			commands: this.commands,
-			skills: runtime?.skills ?? [],
-			stats: this.statsOverride ?? runtime?.stats,
-			contextWindow: this.contextWindowOverride ?? runtime?.contextWindow ?? 0,
-			validationWarnings: runtime?.config.validationWarnings ?? [],
+			commands: this.buildCommands(),
+			builtinCommands: [...BUILTIN_VIBE_COMMANDS],
+			capabilities: {
+				canDeleteSession: false,
+				supportsSteer: true,
+			},
 			notices: [...this.notices],
 			trustDetails: this.trustDetails,
 			sessionList: this.sessionList,
@@ -1327,6 +1320,7 @@ export const vibeHarnessDefinition: HarnessDefinition = {
 	id: 'vibe',
 	displayName: 'Mistral Vibe',
 	commandNames: ['vibe'],
+	executablePathSetting: 'vibe.executablePath',
 	shouldInterceptArgs: isInteractiveVibeInvocation,
 	createSession: (options) => new VibeSession(options),
 };

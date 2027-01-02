@@ -6,6 +6,12 @@
   "engines": {
     "vscode": "^1.150.0"
   },
+  "repository":{
+    "type": "git",
+    "url": "https://github.com/alfuentes123/omvs"
+  },
+  "license":"MIT",
+  "publisher": "AlfonsoFuentes",
   "categories": [
     "Other"
   ],
@@ -41,6 +47,24 @@
       {
         "command": "omvs.newVibe",
         "title": "New Mistral Vibe",
+        "category": "OMVS",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "omvs.newAntigravity",
+        "title": "New Antigravity CLI",
+        "category": "OMVS",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "omvs.newOmp",
+        "title": "New OMP",
+        "category": "OMVS",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "omvs.newOpencode",
+        "title": "New OpenCode",
         "category": "OMVS",
         "icon": "$(sparkle)"
       },
@@ -101,7 +125,7 @@
         "omvs.enableHarnessGui": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically switch OMVS sidebar terminal tabs to a native GUI when running supported AI CLI harnesses (such as Mistral Vibe)."
+          "description": "Automatically switch OMVS sidebar terminal tabs to a native GUI when running supported AI CLI harnesses (such as Mistral Vibe, Antigravity CLI, OpenCode, or OMP)."
         },
         "omvs.showEmptyTerminal": {
           "type": "boolean",
@@ -120,6 +144,45 @@
           "type": "string",
           "default": "",
           "description": "Optional override path to the vibe-app-server executable."
+        },
+        "omvs.antigravity.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override path to the agy (Antigravity CLI) executable."
+        },
+        "omvs.antigravity.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional extra flags passed to 'agy acp' (for example, '--sandbox' or '--process-per-session')."
+        },
+        "omvs.opencode.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override path to the opencode executable."
+        },
+        "omvs.opencode.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional extra flags passed to 'opencode acp' (for example, '--print-logs')."
+        },
+        "omvs.omp.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override path to the omp executable."
+        },
+        "omvs.omp.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional extra flags passed to 'omp --mode rpc-ui' (for example, '--profile', 'work' or '--advisor')."
         },
         "omvs.launchOptions": {
           "type": "array",

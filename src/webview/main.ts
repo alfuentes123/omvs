@@ -62,13 +62,21 @@ let tabIdSeq = 0;
 let launchOptions: LaunchOption[] = [];
 let supportedHarnesses: SupportedHarnessInfo[] = [
 	{ id: 'vibe', displayName: 'Mistral Vibe', command: 'vibe' },
+	{ id: 'antigravity', displayName: 'Antigravity CLI', command: 'agy' },
+	{ id: 'opencode', displayName: 'OpenCode', command: 'opencode' },
+	{ id: 'omp', displayName: 'OMP', command: 'omp' },
 ];
 let extensionSettings: ExtensionSettingsState = {
 	enableHarnessGui: true,
 	showEmptyTerminal: true,
 	disabledHarnesses: [],
 	launchOptions: [],
-	allHarnesses: [{ id: 'vibe', displayName: 'Mistral Vibe', command: 'vibe' }],
+	allHarnesses: [
+		{ id: 'vibe', displayName: 'Mistral Vibe', command: 'vibe' },
+		{ id: 'antigravity', displayName: 'Antigravity CLI', command: 'agy' },
+		{ id: 'opencode', displayName: 'OpenCode', command: 'opencode' },
+		{ id: 'omp', displayName: 'OMP', command: 'omp' },
+	],
 };
 let settingsOpen = false;
 let appearanceConfig: TerminalAppearanceConfig = {
@@ -99,6 +107,7 @@ const settingsPanel = new SettingsPanel(settingsOverlayEl, {
 		vscode.postMessage({ type: 'removeLaunchOption', index });
 	},
 	onToggleEnableHarnessGui: (enabled) => {
+		extensionSettings = { ...extensionSettings, enableHarnessGui: enabled };
 		vscode.postMessage({ type: 'setEnableHarnessGui', enabled });
 	},
 	onOpenVsCodeSettings: () => {
@@ -413,10 +422,15 @@ function exitHarnessMode(tab: TabState): void {
 }
 
 function updateTabFromHarnessState(tab: TabState, state: HarnessUiState): void {
-	tab.titleEl.textContent = state.title || 'Mistral Vibe';
-	tab.tabEl.title = `${state.title} — ${state.cwd}`;
+	const fallbackName = state.displayName || 'AI Harness';
+	tab.titleEl.textContent = state.title || fallbackName;
+	tab.tabEl.title = `${state.title || fallbackName} — ${state.cwd}`;
 
-	if (state.activeCallbacks.length > 0 || state.status === 'needs_trust') {
+	if (
+		state.activeCallbacks.length > 0 ||
+		state.status === 'needs_trust' ||
+		state.status === 'needs_auth'
+	) {
 		tab.statusDotEl.className = 'tab-status-dot blocked';
 	} else if (state.isRunning) {
 		tab.statusDotEl.className = 'tab-status-dot running';
@@ -573,9 +587,11 @@ function createTab(launchOptionIndex?: number, harnessId?: HarnessId): void {
 	const fitAddon = new FitAddon();
 	term.loadAddon(fitAddon);
 
+	const useNativeGui = Boolean(harnessInfo && extensionSettings.enableHarnessGui);
+
 	const tabState: TabState = {
 		id: tabId,
-		terminalTitle: harnessInfo ? 'Terminal' : title,
+		terminalTitle: useNativeGui ? 'Terminal' : title,
 		emptyTerminalNumber,
 		tabEl,
 		titleEl,
@@ -586,7 +602,7 @@ function createTab(launchOptionIndex?: number, harnessId?: HarnessId): void {
 		term,
 		fitAddon,
 		termOpened: false,
-		mode: harnessInfo ? 'harness' : 'terminal',
+		mode: useNativeGui ? 'harness' : 'terminal',
 		lastCols: 80,
 		lastRows: 24,
 		exited: false,
@@ -651,7 +667,7 @@ function createTab(launchOptionIndex?: number, harnessId?: HarnessId): void {
 
 	activateTab(tabId, false);
 
-	if (harnessInfo) {
+	if (useNativeGui && harnessInfo) {
 		enterHarnessMode(tabState, harnessInfo.displayName);
 		vscode.postMessage({
 			type: 'createTab',
@@ -673,6 +689,7 @@ function createTab(launchOptionIndex?: number, harnessId?: HarnessId): void {
 		tabId,
 		cols,
 		rows,
+		harnessId: harnessInfo?.id,
 		launchOptionIndex: option ? launchOptionIndex : undefined,
 	});
 

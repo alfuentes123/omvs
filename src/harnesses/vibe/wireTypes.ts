@@ -45,6 +45,7 @@ export interface ModelConfigView {
 	maxContextLength?: number | null;
 	autoCompactThreshold?: number | null;
 	thinkingLevels: string[];
+	thinkingLevelLabels?: Record<string, string>;
 	imageDelivery?: 'native' | 'resource_link' | null;
 	source?: 'admin' | 'catalog' | 'project' | 'local' | null;
 	requires?: ModelRequirementView | null;
@@ -215,6 +216,17 @@ export interface EffectResultDisplay {
 	suffix?: string;
 }
 
+export interface EffectLocation {
+	path: string;
+	line?: number | null;
+}
+
+export interface EffectDiff {
+	path: string;
+	oldText?: string | null;
+	newText: string;
+}
+
 export interface EffectDetail {
 	kind: string;
 	toolName: string;
@@ -222,6 +234,8 @@ export interface EffectDetail {
 	input?: unknown;
 	childSessionId?: string | null;
 	agentName?: string | null;
+	locations?: EffectLocation[];
+	diffs?: EffectDiff[];
 }
 
 export type EffectState =
@@ -303,11 +317,18 @@ export interface UserQuestionResult {
 	cancelled: boolean;
 }
 
+export interface PermissionOptionChoice {
+	optionId: string;
+	name: string;
+	kind: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always' | string;
+}
+
 export interface ApprovalCallbackDetail {
 	kind: 'approval';
 	effect: EffectDetail;
 	requiredPermissions?: Array<Record<string, unknown>>;
 	choices: ApprovalDecisionType[];
+	permissionOptions?: PermissionOptionChoice[];
 	pathScopeChoices?: PathGrantScope[];
 	relatedEntryId?: string | null;
 	reason?: string | null;
@@ -322,7 +343,37 @@ export interface UserInputCallbackDetail {
 	relatedEntryId?: string | null;
 }
 
-export type CallbackDetail = ApprovalCallbackDetail | UserInputCallbackDetail;
+export interface ElicitationFieldOption {
+	value: string;
+	label: string;
+}
+
+export interface ElicitationFormField {
+	name: string;
+	title: string;
+	description?: string;
+	fieldType: 'string' | 'number' | 'integer' | 'boolean' | 'enum' | 'multi_enum';
+	required?: boolean;
+	defaultValue?: unknown;
+	options?: ElicitationFieldOption[];
+	minLength?: number;
+	maxLength?: number;
+	minimum?: number;
+	maximum?: number;
+	format?: string;
+}
+
+export interface ElicitationCallbackDetail {
+	kind: 'elicitation';
+	message: string;
+	fields: ElicitationFormField[];
+	relatedEntryId?: string | null;
+}
+
+export type CallbackDetail =
+	| ApprovalCallbackDetail
+	| UserInputCallbackDetail
+	| ElicitationCallbackDetail;
 
 export type CallbackOutput =
 	| {
@@ -333,6 +384,11 @@ export type CallbackOutput =
 	| {
 			type: 'user_input';
 			result: UserQuestionResult;
+	  }
+	| {
+			type: 'elicitation';
+			action: 'accept' | 'decline' | 'cancel';
+			content?: Record<string, unknown>;
 	  };
 
 export type CallbackState =

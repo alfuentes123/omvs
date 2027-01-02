@@ -172,6 +172,30 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider, vscode.
 		});
 	}
 
+	public async newAntigravity(): Promise<void> {
+		await vscode.commands.executeCommand('omvs.terminalView.focus');
+		this.postOrQueueMessage({
+			type: 'requestNewTab',
+			harnessId: 'antigravity',
+		});
+	}
+
+	public async newOpencode(): Promise<void> {
+		await vscode.commands.executeCommand('omvs.terminalView.focus');
+		this.postOrQueueMessage({
+			type: 'requestNewTab',
+			harnessId: 'opencode',
+		});
+	}
+
+	public async newOmp(): Promise<void> {
+		await vscode.commands.executeCommand('omvs.terminalView.focus');
+		this.postOrQueueMessage({
+			type: 'requestNewTab',
+			harnessId: 'omp',
+		});
+	}
+
 	public async openSettingsView(): Promise<void> {
 		await vscode.commands.executeCommand('omvs.terminalView.focus');
 		this.postOrQueueMessage({ type: 'openSettingsView' });
@@ -199,7 +223,9 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider, vscode.
 				.filter((def) => !disabledSet.has(def.id))
 				.map((def) => ({
 					label: `$(sparkle) ${def.displayName}`,
-					description: `Native GUI (${def.commandNames[0] ?? def.id})`,
+					description: settings.enableHarnessGui
+						? `Native GUI (${def.commandNames[0] ?? def.id})`
+						: `Raw CLI (${def.commandNames[0] ?? def.id})`,
 					harnessId: def.id,
 				})),
 			...settings.launchOptions.map((opt, index) => ({
@@ -317,15 +343,28 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider, vscode.
 				if (message.harnessId) {
 					const definition = this.registry.getById(message.harnessId);
 					if (definition) {
-						const cwd = this.getCurrentWorkspaceCwd();
-						const session: TabSession = {
-							tabId: message.tabId,
-							cwd,
-							outputBuffer: '',
-							exited: false,
-						};
-						this.sessions.set(message.tabId, session);
-						await this.enterHarness(session, definition, cwd, []);
+						const enableHarnessGui = vscode.workspace
+							.getConfiguration('omvs')
+							.get<boolean>('enableHarnessGui', true);
+						if (enableHarnessGui) {
+							const cwd = this.getCurrentWorkspaceCwd();
+							const session: TabSession = {
+								tabId: message.tabId,
+								cwd,
+								outputBuffer: '',
+								exited: false,
+							};
+							this.sessions.set(message.tabId, session);
+							await this.enterHarness(session, definition, cwd, []);
+							return;
+						}
+
+						const cliCommand = definition.commandNames[0] ?? definition.id;
+						this.postMessage({ type: 'exitHarness', tabId: message.tabId });
+						this.spawnTerminalSession(message.tabId, message.cols, message.rows, {
+							name: definition.displayName,
+							command: cliCommand,
+						});
 						return;
 					}
 				}
@@ -350,12 +389,23 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider, vscode.
 				if (existing?.harnessId) {
 					const definition = this.registry.getById(existing.harnessId);
 					if (definition) {
-						await this.enterHarness(
-							existing,
-							definition,
-							existing.cwd,
-							existing.harnessArgs ?? []
-						);
+						const enableHarnessGui = vscode.workspace
+							.getConfiguration('omvs')
+							.get<boolean>('enableHarnessGui', true);
+						if (enableHarnessGui) {
+							await this.enterHarness(
+								existing,
+								definition,
+								existing.cwd,
+								existing.harnessArgs ?? []
+							);
+						} else {
+							await this.handleSwitchHarnessToRawTui(
+								message.tabId,
+								message.cols,
+								message.rows
+							);
+						}
 						return;
 					}
 				}
@@ -453,9 +503,19 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider, vscode.
 				return;
 			}
 			case 'setEnableHarnessGui': {
-				await vscode.workspace
-					.getConfiguration('omvs')
-					.update('enableHarnessGui', message.enabled, vscode.ConfigurationTarget.Global);
+				const config = vscode.workspace.getConfiguration('omvs');
+				await config.update(
+					'enableHarnessGui',
+					message.enabled,
+					vscode.ConfigurationTarget.Global
+				);
+				if (config.inspect<boolean>('enableHarnessGui')?.workspaceValue !== undefined) {
+					await config.update(
+						'enableHarnessGui',
+						message.enabled,
+						vscode.ConfigurationTarget.Workspace
+					);
+				}
 				this.postMessage({ type: 'settings', settings: this.readExtensionSettings() });
 				return;
 			}
@@ -496,9 +556,16 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider, vscode.
 		session.harnessId = definition.id;
 		session.harnessArgs = [...args];
 
-		const executablePath = vscode.workspace
-			.getConfiguration('omvs')
-			.get<string>('vibe.executablePath', '');
+		const omvsConfig = vscode.workspace.getConfiguration('omvs');
+		const executablePath = definition.executablePathSetting
+			? omvsConfig.get<string>(definition.executablePathSetting, '')
+			: '';
+		const rawExtraArgs = definition.extraArgsSetting
+			? omvsConfig.get<unknown>(definition.extraArgsSetting, [])
+			: [];
+		const extraArgs = Array.isArray(rawExtraArgs)
+			? rawExtraArgs.filter((item): item is string => typeof item === 'string')
+			: [];
 		const extensionVersion =
 			(this.context.extension.packageJSON as { version?: string } | undefined)?.version ??
 			'0.0.1';
@@ -510,6 +577,7 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider, vscode.
 			hasUnderlyingTerminal: Boolean(session.pty && !session.exited),
 			extensionVersion,
 			executablePath,
+			extraArgs,
 		});
 
 		session.harnessSession = harnessSession;
@@ -620,6 +688,7 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider, vscode.
 		const extConfig = vscode.workspace.getConfiguration('omvs');
 		const defaultShellSetting = extConfig.get<string>('shell', '');
 		const defaultArgsSetting = extConfig.get<string[]>('shellArgs', []);
+		const enableHarnessGui = extConfig.get<boolean>('enableHarnessGui', true);
 
 		const resolvedShell = resolveShell({
 			configuredShell: session.launchOption?.shell ?? defaultShellSetting,
@@ -628,7 +697,7 @@ export class TerminalViewProvider implements vscode.WebviewViewProvider, vscode.
 		});
 
 		const shimEnv: ShimEnvOptions | undefined =
-			this.shimInfo && this.bridge.port > 0
+			enableHarnessGui && this.shimInfo && this.bridge.port > 0
 				? {
 						shimDir: this.shimInfo.shimDir,
 						shimScriptPath: this.shimInfo.shimScriptPath,

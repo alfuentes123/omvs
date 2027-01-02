@@ -11,6 +11,7 @@ export interface HarnessCreateSessionOptions {
 	readonly hasUnderlyingTerminal: boolean;
 	readonly extensionVersion: string;
 	readonly executablePath?: string;
+	readonly extraArgs?: readonly string[];
 }
 
 export interface HarnessSession {
@@ -25,6 +26,8 @@ export interface HarnessDefinition {
 	readonly id: HarnessId;
 	readonly displayName: string;
 	readonly commandNames: readonly string[];
+	readonly executablePathSetting?: string;
+	readonly extraArgsSetting?: string;
 	shouldInterceptArgs(args: readonly string[]): boolean;
 	createSession(options: HarnessCreateSessionOptions): HarnessSession;
 }
